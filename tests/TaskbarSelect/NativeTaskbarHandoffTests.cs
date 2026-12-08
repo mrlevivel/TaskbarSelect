@@ -100,10 +100,13 @@ namespace TaskbarSelect
             click.PreviewOnly = false; click.NativeGesture = false;
             check(TaskbarNativeSelection.ObserveForegroundForClick(click, 999, 1100), "Ordinary injected-input handling is unchanged");
             click.NativeGesture = true; target.NeedsNativeSelection = false;
-            check(TaskbarNativeSelection.ObserveForegroundForClick(click, 999, 1100), "Verified ordinary application activation behavior is unchanged");
+            check(!TaskbarNativeSelection.ObserveForegroundForClick(click, 999, 1100) &&
+                TaskbarNativeSelection.ObserveForegroundForClick(click, 1050, 1100),
+                "Ordinary application selection ignores pre-click events and accepts subsequent activation");
             target.NeedsNativeSelection = true; click.Verification.Complete = false;
-            check(TaskbarNativeSelection.ObserveForegroundForClick(click, 999, 1100),
-                "Events before asynchronous target verification keep existing delivery behavior; the native consumer checks chronology later");
+            check(!TaskbarNativeSelection.ObserveForegroundForClick(click, 999, 1100) &&
+                TaskbarNativeSelection.ObserveForegroundForClick(click, 1050, 1100),
+                "Pending verification preserves post-click activation and ignores earlier events");
             check(TaskbarNativeSelection.ObserveForegroundForClick(null, 999, 1100), "Foreground tracking outside a taskbar click is unchanged");
         }
 

@@ -23,14 +23,14 @@ namespace TaskbarSelect
         internal bool Visible { get; private set; }
         internal double Strength { get; private set; }
 
-        internal void Show(long now)
+        internal void Show(long now, bool reveal = true)
         {
             // Repainting or changing a palette while shown must not repeatedly
             // start a new border. A new reveal requires Hide followed by Show.
             if (Visible) { Value(now); return; }
             Visible = true;
             started = latest = now;
-            Active = Allowed();
+            Active = reveal && Allowed();
             value = Active ? 0 : 1;
             Strength = Active ? 1 : 0;
         }

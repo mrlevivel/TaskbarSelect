@@ -96,11 +96,18 @@ Assert-InstallerSmokeMode -Version $version -CandidateVersion $CandidateVersion 
 Check $true 'Smoke version matches the explicit candidate version or beta release tag'
 $setup = Join-Path $repoRoot "dist\TaskbarSelect-$version-Setup.exe"
 $setupHash = Hash $setup; $exeHash = Hash $artifactExe
-Assert-InstallerChecksum -Lines (Get-Content -LiteralPath (Join-Path $repoRoot 'dist\SHA256SUMS.txt')) -Filename ([IO.Path]::GetFileName($setup)) -Hash $setupHash
+$checksumLines = Get-Content -LiteralPath (Join-Path $repoRoot 'dist\SHA256SUMS.txt')
+Assert-InstallerChecksum -Lines $checksumLines -Filename ([IO.Path]::GetFileName($setup)) -Hash $setupHash
 Check $true 'Setup hash matches distribution checksums'
+$popupCacheHash = $null
+if ($version -ceq '1.0.0-beta.22') {
+    $popupCacheHash = Hash (Join-Path $repoRoot 'artifacts\MultiAppPopupCache.dll')
+    Assert-InstallerChecksum -Lines $checksumLines -Filename 'MultiAppPopupCache.dll' -Hash $popupCacheHash
+    Check $true 'Native popup cache hash matches distribution checksums'
+}
 $previousVersion = $null; $previousHash = $null
 $baselineSpec = $null
-if ($version -cin @('1.0.0-beta.12', '1.0.0-beta.13', '1.0.0-beta.14', '1.0.0-beta.15', '1.0.0-beta.16', '1.0.0-beta.17', '1.0.0-beta.18', '1.0.0-beta.19', '1.0.0-beta.20', '1.0.0-beta.21')) {
+if ($version -cin @('1.0.0-beta.12', '1.0.0-beta.13', '1.0.0-beta.14', '1.0.0-beta.15', '1.0.0-beta.16', '1.0.0-beta.17', '1.0.0-beta.18', '1.0.0-beta.19', '1.0.0-beta.20', '1.0.0-beta.21', '1.0.0-beta.22')) {
     $baselineSpec = Get-InstallerLifecycleBaseline -Version $version
     if (-not $PreviousInstallerPath) { throw 'Production lifecycle validation requires its exact released predecessor.' }
 }
@@ -141,9 +148,11 @@ if (-not $smokeIntegrityAvailable -or $smokeIntegrity -ne 8192 -or -not $smokeEl
     throw 'BLOCKED: A genuine MED non-elevated disposable installer launcher is unavailable.'
 }
 $result = [ordered]@{ status = 'running'; version = $version; sourceSha = $env:GITHUB_SHA; setupSha256 = $setupHash; exeSha256 = $exeHash; installDirectory = $installDir; candidateMode = [bool]$CandidateVersion; upgradeFrom = $version; previousSetupSha256 = $previousHash; checks = 0; rememberedApprovalLifecycleExecuted = $false; interactiveUacTested = $false; installerRefusalFixturePassed = $false }
+if ($popupCacheHash) { $result.popupCacheSha256 = $popupCacheHash }
 try {
     RunBounded $setup @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/SP-', '/NOICONS', '/CURRENTUSER', ('/DIR="' + $installDir + '"'), ('/LOG="' + (Join-Path $evidence 'setup.log') + '"')) 60000 'Setup'
     $sources = [ordered]@{ 'TaskbarSelect.exe' = 'artifacts\TaskbarSelect.exe'; 'README.md' = 'docs\package\README.md'; 'RELEASE_NOTES.md' = 'RELEASE_NOTES.md'; 'TESTING.md' = 'TESTING.md'; 'SECURITY.md' = 'SECURITY.md'; 'CHANGELOG.md' = 'CHANGELOG.md'; 'LICENSE' = 'LICENSE'; 'ARTWORK.md' = 'assets\ARTWORK.md' }
+    if ($popupCacheHash) { $sources['MultiAppPopupCache.dll'] = 'artifacts\MultiAppPopupCache.dll' }
     foreach ($entry in $sources.GetEnumerator()) { Check ((Hash (Join-Path $installDir $entry.Key)) -eq (Hash (Join-Path $repoRoot $entry.Value))) "Installed payload matches its source: $($entry.Key)" }
     $installedExe = Join-Path $installDir 'TaskbarSelect.exe'; $uninstaller = Join-Path $installDir 'unins000.exe'
     Check ([Diagnostics.FileVersionInfo]::GetVersionInfo($installedExe).ProductVersion -ceq $version -and (Hash $installedExe) -eq $exeHash) 'Installed EXE version and hash match packaged artifact'

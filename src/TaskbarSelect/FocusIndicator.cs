@@ -39,6 +39,7 @@ namespace TaskbarSelect
         internal int PinRailInset, PinCornerLength;
         internal Color AccentColor;
         internal Color Outer, Inner, GlowColor;
+        internal double? RevealedPhase;
         internal static FocusIndicatorVisual Create(FocusIndicatorTarget target, FocusIndicatorMode mode, string accent, bool dark, bool glow = false)
         { return Create(target, mode, accent, dark, glow, -1); }
         internal static FocusIndicatorVisual Create(FocusIndicatorTarget target, FocusIndicatorMode mode, string accent, bool dark, bool glow, int lighting)
@@ -159,12 +160,18 @@ namespace TaskbarSelect
         internal bool SameAppearance(FocusIndicatorVisual other)
         {
             if (other == null || !FocusedWindowPolicy.SameWindow(Target.Identity, other.Target.Identity) ||
+                !SameShape(other) || Mode != other.Mode || Lighting != other.Lighting || Finish != other.Finish || Dark != other.Dark ||
+                AccentColor != other.AccentColor || Outer != other.Outer || Inner != other.Inner || GlowColor != other.GlowColor) return false;
+            return true;
+        }
+        internal bool SameShape(FocusIndicatorVisual other)
+        {
+            if (other == null ||
                 Bounds != other.Bounds || Target.Frame != other.Target.Frame || Target.Dpi != other.Target.Dpi ||
                 Target.Corner != other.Target.Corner || Thickness != other.Thickness || OuterThickness != other.OuterThickness ||
                 PinRail != other.PinRail || PinRailFocused != other.PinRailFocused || PinRailInset != other.PinRailInset ||
                 PinCorner != other.PinCorner || PinCornerLength != other.PinCornerLength || ReservedPinCorner != other.ReservedPinCorner ||
-                Mode != other.Mode || Lighting != other.Lighting || Finish != other.Finish || Dark != other.Dark || AccentColor != other.AccentColor ||
-                Outer != other.Outer || Inner != other.Inner || GlowWidth != other.GlowWidth || GlowColor != other.GlowColor ||
+                GlowWidth != other.GlowWidth ||
                 Target.Monitors.Length != other.Target.Monitors.Length) return false;
             for (int i = 0; i < Target.Monitors.Length; i++) if (Target.Monitors[i] != other.Target.Monitors[i]) return false;
             return true;
@@ -225,6 +232,12 @@ namespace TaskbarSelect
         IntPtr Window { get; }
         void Present(FocusIndicatorVisual visual);
     }
+    internal interface IFocusIndicatorHandoff
+    {
+        bool Ready { get; }
+        double? PhaseFor(FocusedWindowSnapshot target);
+        FocusIndicatorSurface Adopt(FocusIndicatorVisual next, Action<IFocusIndicatorSurface, Exception> stopped);
+    }
     internal enum FocusIndicatorChangeKind { Location, MoveStart, MoveEnd, Hidden, Destroyed }
     internal sealed class FocusIndicatorChange
     {
@@ -261,7 +274,7 @@ namespace TaskbarSelect
         int generation, eventRevision;
         long quietSince;
         bool geometryPending, movingSignal, ownMoveSize;
-        bool disposed;
+        bool disposed, adoptedFrame;
         internal FocusIndicator(Func<IntPtr, bool> ignoreWindow = null)
             : this(new FocusIndicatorApi(), delegate { return new FocusIndicatorSurface(); }, ignoreWindow)
         { create = delegate { return new FocusIndicatorSurface(stopped: SurfaceStopped); }; }
@@ -285,7 +298,8 @@ namespace TaskbarSelect
             if (failure != null) Error = "Focus indicator animation unavailable; window controls remain active.";
         }
         internal void Update(int style, string accent, bool paused, bool glow = false, int lighting = -1, int finish = 0,
-            Func<FocusedWindowSnapshot, bool> reservePinCorner = null)
+            Func<FocusedWindowSnapshot, bool> reservePinCorner = null, Func<IntPtr, bool> holdForTaskbarMove = null,
+            IFocusIndicatorHandoff handoff = null)
         {
             if (disposed) return;
             Error = null;
@@ -314,6 +328,35 @@ namespace TaskbarSelect
                 // Conversely a lost END can recover once native move state,
                 // pointer buttons and the physical frame have all settled.
                 if (movingSignal && api.PointerButtonDown()) { HideSurface(); return; }
+                // Keep watching the physical frame while Explorer hands the window
+                // to the mover. An existing, stationary frame stays in place.
+                if (holdForTaskbarMove != null && holdForTaskbarMove(foreground)) {
+                    lastGeometry = current.Copy(); return;
+                }
+                double? phase = handoff == null ? null : handoff.PhaseFor(current.Identity);
+                if (phase.HasValue && !handoff.Ready) {
+                    // The hover frame already owns these pixels. A normal focus
+                    // surface would duplicate the edge while the preview is up.
+                    HideSurface(); return;
+                }
+                FocusLightingMode resolved = FocusAppearance.ResolveLighting(lighting, glow);
+                if (resolved != FocusLightingMode.None && !api.GlowAllowed()) resolved = FocusLightingMode.None;
+                bool reserved = reservePinCorner != null && reservePinCorner(current.Identity.Copy());
+                var visual = FocusIndicatorVisual.Create(current, mode, FocusAppearance.NormalizeAccent(accent), api.Dark(), false, (int)resolved, finish, reserved);
+                if (visual == null) { Hide(); return; }
+                if (phase.HasValue && api.Foreground() == foreground && api.DesktopAllowed() &&
+                    eventRevision == revision && generation == observingGeneration) {
+                    var carried = handoff.Adopt(visual, SurfaceStopped);
+                    if (carried != null) {
+                        HideSurface();
+                        surface = carried; adoptedFrame = true;
+                        if (api.Foreground() != foreground || !api.DesktopAllowed()) { Hide(); return; }
+                        if (eventRevision != revision || generation != observingGeneration) { HideSurface(); return; }
+                        geometryPending = movingSignal = false; settling = null;
+                        lastGeometry = current.Copy(); currentVisual = visual.Copy();
+                        return;
+                    }
+                }
                 if (geometryPending) {
                     long now = api.Now();
                     if (settling == null || !SameGeometry(settling, current)) {
@@ -322,11 +365,6 @@ namespace TaskbarSelect
                     if (now < quietSince || now - quietSince < 120) { HideSurface(); return; }
                     geometryPending = movingSignal = false; settling = null;
                 }
-                FocusLightingMode resolved = FocusAppearance.ResolveLighting(lighting, glow);
-                if (resolved != FocusLightingMode.None && !api.GlowAllowed()) resolved = FocusLightingMode.None;
-                bool reserved = reservePinCorner != null && reservePinCorner(current.Identity.Copy());
-                var visual = FocusIndicatorVisual.Create(current, mode, FocusAppearance.NormalizeAccent(accent), api.Dark(), false, (int)resolved, finish, reserved);
-                if (visual == null) { Hide(); return; }
                 if (surface == null) {
                     var added = create();
                     if (generation != observingGeneration || eventRevision != revision) {
@@ -336,13 +374,19 @@ namespace TaskbarSelect
                 }
                 if (surface == null) throw new InvalidOperationException("Focus indicator surface unavailable.");
                 if (reservePinCorner != null && reservePinCorner(current.Identity.Copy()) != reserved) { HideSurface(); return; }
+                visual.RevealedPhase = phase;
                 surface.Present(visual);
                 // Showing our nonactivating window can race another app taking
                 // focus. A new foreground never inherits the previous outline.
                 if (api.Foreground() != foreground || !api.DesktopAllowed()) Hide();
                 else if (eventRevision != revision || generation != observingGeneration) HideSurface();
                 else if (reservePinCorner != null && reservePinCorner(current.Identity.Copy()) != reserved) HideSurface();
-                else { lastGeometry = current.Copy(); currentVisual = visual.Copy(); }
+                else {
+                    lastGeometry = current.Copy(); currentVisual = visual.Copy();
+                    // A replacement carrying the preview's reveal also receives
+                    // Explorer's late, unchanged location events after focus.
+                    if (phase.HasValue) adoptedFrame = true;
+                }
             } catch (FocusIndicatorGeometryChangedException) {
                 GeometryChanged();
             } catch (Exception failure) {
@@ -385,6 +429,10 @@ namespace TaskbarSelect
                 change.Child != 0 || (change.Object != 0 && !(change.Kind == FocusIndicatorChangeKind.Location && change.Object == -4))) return;
             try {
                 if (change.Kind == FocusIndicatorChangeKind.Hidden || change.Kind == FocusIndicatorChangeKind.Destroyed) { Hide(); return; }
+                if (adoptedFrame && change.Kind == FocusIndicatorChangeKind.Location) {
+                    var current = api.Read(change.Window);
+                    if (Eligible(current, change.Window) && !current.Moving && SameGeometry(lastGeometry, current)) return;
+                }
                 if (change.Kind == FocusIndicatorChangeKind.MoveStart) movingSignal = true;
                 if (change.Kind == FocusIndicatorChangeKind.MoveEnd) movingSignal = false;
                 GeometryChanged();
@@ -395,6 +443,12 @@ namespace TaskbarSelect
             if (disposed || observed == null || observed.Window != window) return;
             ownMoveSize = moving;
             GeometryChanged();
+        }
+        internal void ObserveForeground(IntPtr window)
+        {
+            // A queued popup activation can arrive after the selected window
+            // is already foreground. Keep its current observer and visual.
+            if (observed != null && observed.Window != window && api.Foreground() != observed.Window) Hide();
         }
         void GeometryChanged()
         {
@@ -410,6 +464,7 @@ namespace TaskbarSelect
         void HideSurface()
         {
             currentVisual = null;
+            adoptedFrame = false;
             var previous = surface; surface = null;
             if (previous != null) try { previous.Dispose(); } catch { }
         }
@@ -461,6 +516,14 @@ namespace TaskbarSelect
             // DWM exposes a preference, not an exact radius for custom frames.
             return (Math.Max(96, Math.Min(768, dpi)) * (preference == 3 ? 4 : 8) + 48) / 96;
         }
+        internal static int ReadCornerRadius(IntPtr window, int dpi)
+        {
+            int preference;
+            if (DwmGetWindowAttribute(window, 33, out preference, sizeof(int)) != 0) return 0;
+            if (!IsIconic(window)) return CornerRadius(dpi, preference, IsZoomed(window), TaskbarMover.Arranged(window));
+            var placement = WindowHistory.ReadPlacement(window);
+            return CornerRadius(dpi, preference, placement.HasValue && (placement.Value.Flags & 2) != 0, false);
+        }
         internal static bool Dark()
         {
             long now = Environment.TickCount & Int32.MaxValue;
@@ -485,6 +548,12 @@ namespace TaskbarSelect
         internal static bool Moving(uint flags, IntPtr moveSize)
         { return (flags & 2) != 0 || moveSize != IntPtr.Zero; }
         internal static bool MatchesFrame(FocusIndicatorTarget target)
+        { return MatchesFrame(target, false); }
+
+        internal static bool MatchesOwnedPreviewFrame(FocusIndicatorTarget target)
+        { return MatchesFrame(target, true); }
+
+        static bool MatchesFrame(FocusIndicatorTarget target, bool ownedPreview)
         {
             if (target == null || target.Identity == null || target.ShellSurface) return false;
             Native.Rect frame;
@@ -494,7 +563,7 @@ namespace TaskbarSelect
                 frame.Left != target.Frame.Left || frame.Top != target.Frame.Top || frame.Right != target.Frame.Right || frame.Bottom != target.Frame.Bottom ||
                 dpi == 0 || Math.Max(96, Math.Min(768, dpi)) != target.Dpi ||
                 DwmGetWindowAttribute(target.Identity.Window, 14, out cloaked, sizeof(int)) != 0 || cloaked != 0 ||
-                WindowShelfCatalog.IsFullscreenForMovement(target.Identity.Window)) return false;
+                (!ownedPreview && WindowShelfCatalog.IsFullscreenForMovement(target.Identity.Window))) return false;
             var gui = new GuiInfo { Size = Marshal.SizeOf(typeof(GuiInfo)) };
             return GetGUIThreadInfo(target.Identity.Thread, ref gui) && !Moving(gui.Flags, gui.MoveSize) && (gui.Flags & (4 | 8 | 16)) == 0;
         }
@@ -536,11 +605,8 @@ namespace TaskbarSelect
                 monitors.Add(new Rectangle(rect.Left, rect.Top, (int)w, (int)h)); return monitors.Count < 128;
             }, IntPtr.Zero);
             if (!complete || monitors.Count == 0 || IsIconic(window)) return null;
-            int cornerPreference; int corner = 0;
-            if (DwmGetWindowAttribute(window, 33, out cornerPreference, sizeof(int)) == 0)
-                corner = CornerRadius((int)dpi, cornerPreference, IsZoomed(window), TaskbarMover.Arranged(window));
             return new FocusIndicatorTarget { Identity = identity, Frame = new Rectangle(bounds.Left, bounds.Top, (int)width, (int)height),
-                Monitors = monitors.ToArray(), Dpi = (int)Math.Min(768, dpi), Corner = corner,
+                Monitors = monitors.ToArray(), Dpi = (int)Math.Min(768, dpi), Corner = ReadCornerRadius(window, (int)dpi),
                 Menu = (gui.Flags & (0x04 | 0x08 | 0x10)) != 0, Moving = Moving(gui.Flags, gui.MoveSize),
                 Fullscreen = WindowShelfCatalog.IsFullscreenForMovement(window) };
         }
@@ -613,9 +679,11 @@ namespace TaskbarSelect
         readonly FlowClock flow = new FlowClock();
         readonly Stopwatch clock = Stopwatch.StartNew();
         readonly Func<long> now;
-        readonly Func<FocusIndicatorVisual, bool> current;
-        readonly Action<IFocusIndicatorSurface, Exception> stopped;
+        Func<FocusIndicatorVisual, bool> current;
+        Action<IFocusIndicatorSurface, Exception> stopped;
         readonly Func<IntPtr, IntPtr, bool> lowerFocusOverlay;
+        IntPtr ownedPreview, positionAfterPreview;
+        static readonly uint OwnProcess = NativeProcessIdentity.Current.Process;
         readonly Timer animationTimer = new Timer { Interval = 15 };
         readonly List<IDisposable> retired = new List<IDisposable>();
         FocusIndicatorVisual visual;
@@ -623,7 +691,7 @@ namespace TaskbarSelect
         LayeredUpload staging;
         Region ownedRegion;
         Bitmap pixels;
-        bool disposed, uploaded;
+        bool disposed, uploaded, recoloringPreview, holdingPreviewPixels;
         int publicationRevision, paintingDepth;
         long renderedAt;
         bool sampledRender;
@@ -643,18 +711,18 @@ namespace TaskbarSelect
         [DllImport("user32.dll", EntryPoint = "GetWindowLongW")] static extern int GetWindowLong32(IntPtr window, int index);
         internal FocusIndicatorSurface(bool invisibleFixture = false, Func<IntPtr, Bitmap, Point, bool> upload = null,
             Func<bool> animationsAllowed = null, Func<long> now = null, Func<FocusIndicatorVisual, bool> current = null,
-            Action<IFocusIndicatorSurface, Exception> stopped = null, Func<IntPtr, IntPtr, bool> lowerFocusOverlay = null)
+            Action<IFocusIndicatorSurface, Exception> stopped = null, Func<IntPtr, IntPtr, bool> lowerFocusOverlay = null,
+            IntPtr ownedPreview = default(IntPtr))
         {
             this.invisibleFixture = invisibleFixture;
             this.upload = upload;
             this.animationsAllowed = animationsAllowed ?? (invisibleFixture ? (Func<bool>)delegate { return false; } : FocusIndicatorNative.AnimationsAllowed);
             motion = new FocusIndicatorMotion(Allowed);
             this.now = now ?? delegate { return clock.ElapsedMilliseconds; };
-            this.current = current ?? delegate(FocusIndicatorVisual value) {
-                return FocusIndicatorNative.DesktopAllowed() && FocusedWindowNative.Foreground() == value.Target.Identity.Window;
-            };
+            this.current = current ?? IsCurrentForeground;
             this.stopped = stopped;
             this.lowerFocusOverlay = lowerFocusOverlay ?? delegate { return false; };
+            this.ownedPreview = ownedPreview;
             animationTimer.Tick += Animate;
         }
         public IntPtr Window { get { return disposed ? IntPtr.Zero : Handle; } }
@@ -673,16 +741,70 @@ namespace TaskbarSelect
         { return IntPtr.Size == 8 ? unchecked((int)GetWindowLongPtr64(window, -20).ToInt64()) : GetWindowLong32(window, -20); }
         internal static Bitmap Render(FocusIndicatorVisual value)
         { return FocusIndicatorPaint.Render(value, 1); }
+
+        static bool IsCurrentForeground(FocusIndicatorVisual value)
+        { return FocusIndicatorNative.DesktopAllowed() && FocusedWindowNative.Foreground() == value.Target.Identity.Window; }
+
+        internal void HoldPreviewStack(bool hold)
+        {
+            if (!disposed && ownedPreview != IntPtr.Zero)
+                positionAfterPreview = hold ? ownedPreview : IntPtr.Zero;
+        }
+
+        internal void HoldPreviewPixels()
+        {
+            if (disposed || !uploaded || ownedPreview == IntPtr.Zero) return;
+            holdingPreviewPixels = true;
+            animationTimer.Stop();
+        }
+
+        internal bool TryAdoptPreview(FocusIndicatorVisual next, Action<IFocusIndicatorSurface, Exception> onStopped,
+            bool allowGeometryChange = false)
+        {
+            if (disposed || ownedPreview == IntPtr.Zero || !uploaded || next == null || next.Target == null ||
+                next.Target.Identity == null || next.Target.Identity.Window == ownedPreview ||
+                (!allowGeometryChange && !next.SameShape(visual)) ||
+                next.Mode != visual.Mode || next.Lighting != visual.Lighting || next.Finish != visual.Finish) return false;
+            if (holdingPreviewPixels) {
+                // Explorer can change the old DWM host during activation. Its final bitmap is
+                // already on our layer. Both handles must still belong to that exact preview.
+                if (!Native.IsWindowVisible(Handle) || !Native.IsWindowVisible(ownedPreview) ||
+                    !MarksFocusSurface(Handle, ownedPreview) ||
+                    !FocusedWindowPolicy.SameWindow(visual.Target.Identity, FocusedWindowNative.Read(ownedPreview))) return false;
+            } else {
+                try { Verify(visual); }
+                catch (FocusIndicatorGeometryChangedException) { return false; }
+            }
+            if (!FocusIndicatorNative.MatchesFrame(next.Target) ||
+                !FocusedWindowPolicy.SameWindow(next.Target.Identity, FocusedWindowNative.Read(next.Target.Identity.Window))) return false;
+            // The same frame remains over the frozen image while its existing
+            // pixels are republished in the normal palette. Its z-order only
+            // follows the app once the preview underneath has been hidden.
+            positionAfterPreview = ownedPreview; ownedPreview = IntPtr.Zero;
+            recoloringPreview = true;
+            try {
+                Present(next);
+                if (disposed || !Object.ReferenceEquals(visual, next)) { Dispose(); return false; }
+                current = IsCurrentForeground;
+                stopped = onStopped;
+                holdingPreviewPixels = false;
+                return true;
+            } catch (Exception) { Dispose(); return false; }
+            finally { recoloringPreview = false; }
+        }
+
         public void Present(FocusIndicatorVisual next)
         {
             if (disposed || next == null || next.Target == null || next.Target.Identity == null) throw new InvalidOperationException("Focus indicator target unavailable.");
             var identity = Verify(next);
             int revision = ++publicationRevision;
             bool changed = !next.SameAppearance(visual);
+            bool shapeChanged = !next.SameShape(visual);
             bool firstShow = visual == null;
             long sampled = now();
-            double progress = firstShow ? 0 : motion.Value(sampled), phase = firstShow ? 0 : Phase(next, sampled);
-            double strength = firstShow ? 0 : motion.Strength;
+            double progress = recoloringPreview ? renderedProgress : firstShow ? 0 : motion.Value(sampled);
+            double phase = recoloringPreview ? renderedPhase : firstShow ? 0 : Phase(next, sampled);
+            double strength = recoloringPreview ? renderedStrength : firstShow ? 0 : motion.Strength;
             if (ShouldRender(next, changed, progress, phase, strength, sampled)) {
                 FocusIndicatorLightingRenderer nextRenderer = null;
                 Bitmap nextPixels = null; Region nextRegion = null;
@@ -699,7 +821,8 @@ namespace TaskbarSelect
                     // timeline after that hidden work so the complete reveal
                     // reveal remains available instead of being spent caching.
                     if (firstShow) {
-                        sampled = now(); motion.Show(sampled); flow.Show(sampled);
+                        sampled = now(); motion.Show(sampled, reveal: !next.RevealedPhase.HasValue);
+                        flow.Show(sampled, next.RevealedPhase.GetValueOrDefault());
                         progress = motion.Value(sampled); phase = Phase(next, sampled);
                         strength = motion.Strength;
                     }
@@ -707,11 +830,14 @@ namespace TaskbarSelect
                     nextPixels = nextRenderer == null ? FocusIndicatorPaint.Render(next, progress, phase, strength) : nextRenderer.Render(progress, phase, strength);
                     ownedPixels = nextRenderer == null;
                     ClearFixture(nextPixels);
-                    if (Handle == IntPtr.Zero) CreateHandle(new CreateParams { Caption = "Taskbar Select focus indicator",
-                        Style = unchecked((int)0x88000000), ExStyle = NoActivate | Transparent | ToolWindow | Layered | (next.PinCorner ? Topmost : 0),
-                        X = next.Bounds.X, Y = next.Bounds.Y, Width = next.Bounds.Width, Height = next.Bounds.Height });
+                    if (Handle == IntPtr.Zero) {
+                        CreateHandle(new CreateParams { Caption = "Taskbar Select focus indicator",
+                            Style = unchecked((int)0x88000000), ExStyle = NoActivate | Transparent | ToolWindow | Layered | (next.PinCorner ? Topmost : 0),
+                            X = next.Bounds.X, Y = next.Bounds.Y, Width = next.Bounds.Width, Height = next.Bounds.Height });
+                        if (ownedPreview != IntPtr.Zero && Handle != IntPtr.Zero) ShelfPreviewGlass.DisableNativeTransitions(Handle);
+                    }
                     if (Handle == IntPtr.Zero) throw new InvalidOperationException("Focus indicator surface unavailable.");
-                    if (changed) {
+                    if (shapeChanged) {
                         nextRegion = FocusIndicatorPaint.Shape(next);
                         using (Graphics graphics = Graphics.FromImage(nextPixels)) {
                             IntPtr nativeRegion = nextRegion.GetHrgn(graphics);
@@ -763,17 +889,24 @@ namespace TaskbarSelect
             Position(identity.Window, next.Bounds);
             Schedule(next);
         }
-        static FocusedWindowSnapshot Verify(FocusIndicatorVisual value)
+        FocusedWindowSnapshot Verify(FocusIndicatorVisual value)
         {
             var identity = FocusedWindowNative.Read(value.Target.Identity.Window);
             if (!FocusedWindowPolicy.SameWindow(value.Target.Identity, identity) || !identity.Visible || FocusIndicatorNative.IsIconic(identity.Window))
                 throw new FocusIndicatorGeometryChangedException();
-            if (!FocusIndicatorNative.MatchesFrame(value.Target)) throw new FocusIndicatorGeometryChangedException();
+            // A preview can fill a monitor with no taskbar. That is our own
+            // disabled, click-through popup, never an external fullscreen app.
+            if (ownedPreview != IntPtr.Zero) {
+                if (identity.Window != ownedPreview || identity.Process != OwnProcess ||
+                    (identity.ExtendedStyle & ShelfPeekSurface.PresentedExtendedStyle) != ShelfPeekSurface.PresentedExtendedStyle ||
+                    !FocusIndicatorNative.MatchesOwnedPreviewFrame(value.Target)) throw new FocusIndicatorGeometryChangedException();
+            } else if (!FocusIndicatorNative.MatchesFrame(value.Target)) throw new FocusIndicatorGeometryChangedException();
             return identity;
         }
         void Animate(object sender, EventArgs args) { AdvanceAnimation(); }
         internal void AdvanceAnimation()
         {
+            if (holdingPreviewPixels) return;
             if (disposed || visual == null || (!motion.Active && !flow.Active)) { if (!disposed) animationTimer.Stop(); return; }
             var frame = visual; int revision = publicationRevision;
             try {
@@ -943,6 +1076,10 @@ namespace TaskbarSelect
         void Position(IntPtr target, Rectangle bounds)
         {
             if (!uploaded || pixels == null) throw new InvalidOperationException("Focus indicator pixels unavailable.");
+            if (positionAfterPreview != IntPtr.Zero) {
+                if (Native.IsWindowVisible(positionAfterPreview)) return;
+                positionAfterPreview = IntPtr.Zero;
+            }
             bool targetTopmost = (ExtendedStyle(target) & Topmost) != 0;
             bool ownTopmost = (ExtendedStyle(Handle) & Topmost) != 0;
             bool corner = visual != null && visual.PinCorner;
@@ -997,10 +1134,12 @@ namespace TaskbarSelect
             internal bool Visible { get; private set; }
             internal bool Active { get; private set; }
             internal double Phase { get { return ticks / (double)LapMilliseconds; } }
-            internal void Show(long now)
+            internal void Show(long now, double phase = 0)
             {
                 if (Visible) return;
-                Visible = true; latest = now; ticks = 0; Active = false;
+                Visible = true; latest = now;
+                ticks = phase > 0 && phase < 1 ? (ulong)Math.Round(phase * LapMilliseconds) % LapMilliseconds : 0;
+                Active = false;
             }
             internal double Value(long now, bool running)
             {

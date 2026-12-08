@@ -78,6 +78,8 @@ namespace TaskbarSelect
         {
             if (disposed) return;
             Error = null;
+            // An empty, settled indicator has no desktop state to observe or retire.
+            if (!retirementOverflow && entries.Count == 0 && (pins == null || pins.Length == 0)) return;
             try {
                 if (paused || !api.DesktopAllowed()) { SuspendSurfaces(); return; }
                 if (retirementOverflow) { ClearEntries(); Error = "Pinned-window indicator observation must be restarted."; return; }

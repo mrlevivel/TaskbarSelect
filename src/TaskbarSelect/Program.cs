@@ -144,7 +144,7 @@ namespace TaskbarSelect
 
     internal sealed partial class Controller : IDisposable
     {
-        internal Settings Settings;
+        internal volatile Settings Settings;
         bool enabled;
         internal bool Enabled
         {
@@ -158,6 +158,11 @@ namespace TaskbarSelect
         internal readonly TaskbarMover Mover;
         internal readonly bool DesktopRuntime;
         internal readonly FocusIndicator FocusFrame;
+        NativeThumbnailPeek nativeThumbnailPeek;
+        string nativeThumbnailError;
+        long nextNativeThumbnailAttach;
+        bool nativeThumbnailDependencyUnavailable;
+        internal bool NativeThumbnailPeekActive { get { return nativeThumbnailPeek != null; } }
         internal readonly PinnedWindowIndicator PinRails;
         internal readonly AdministratorSupport Administrator;
         internal readonly AdministratorPermissionSwitch AdministratorPermissions;
@@ -169,13 +174,18 @@ namespace TaskbarSelect
         {
             DesktopRuntime = installDesktopHooks;
             Mover = installDesktopHooks ? new TaskbarMover() : new TaskbarMover(new TaskbarTargets(), TaskbarInput.Replay, TaskbarMover.ForegroundWindow, false);
+            Mover.MainThumbnailCardAt = point => nativeThumbnailPeek == null ? null : nativeThumbnailPeek.CardAt(point);
+            Mover.MainThumbnailInputVersion = () => nativeThumbnailPeek == null ? -1 : nativeThumbnailPeek.InteractionVersion;
             Mover.ControllerActionGate = delegate { return !disposed && !exitPreparing && !LayoutRecoveryPending; };
             Mover.ControllerActionStarting = delegate { CancelSnapInput(); if (!ownedSnapDispatch) InvalidateOwnedSnapCycle(); };
             Mover.ManualMoveStarted = delegate(IntPtr window) {
                 if (ownedSnapCycleWindow != null && ownedSnapCycleWindow.Handle == window) InvalidateOwnedSnapCycle();
             };
             if (DesktopRuntime) {
-                FocusFrame = new FocusIndicator(IsTransientWindow);
+                FocusFrame = new FocusIndicator(delegate(IntPtr window) {
+                    if (nativeThumbnailPeek != null && nativeThumbnailPeek.OwnsWindow(window)) return true;
+                    return IsTransientWindow(window);
+                });
                 Administrator = new AdministratorSupport();
                 AdministratorPermissions = new AdministratorPermissionSwitch(new PermissionBackend(this));
                 PinRails = new PinnedWindowIndicator(IsTransientWindow, IsPinnedFocusOverlay);
@@ -192,7 +202,8 @@ namespace TaskbarSelect
             Mover.ForegroundChanged += delegate(IntPtr window) {
                 try {
                     if (disposed) return;
-                    HideFocusIndicator();
+                    if (FocusFrame != null) FocusFrame.ObserveForeground(window);
+                    if (Administrator != null) Administrator.HideFocus();
                     ObserveOwnedSnapForeground(window);
                     if (snapAreas != null) snapAreas.ObserveInputForeground(window);
                     FocusedMonitor.ObserveForeground(window, Displays);
@@ -320,6 +331,7 @@ namespace TaskbarSelect
         internal void PreviewShelfActivation(bool visible)
         {
             if (disposed) return;
+            if (visible && nativeThumbnailPeek != null) nativeThumbnailPeek.Suspend();
             previewActivation = visible;
             ActivationPreviewError = null;
             if (shelf != null) shelf.SetActivationPreview(visible);
@@ -443,7 +455,7 @@ namespace TaskbarSelect
         {
             if (shelf == null && (Settings.WindowShelfIdentities.Count > 0 || Settings.SearchAppsShortcut != 0))
                 shelf = new WindowShelfManager(ShelfTargets, delegate { return Settings.ExcludedApps; }, MoveFromShelf,
-                    Mover.ShelfMinimizes, delegate { return Settings; }, Mover.CancelPending, SearchTargets, MoveFromSearch);
+                    Mover.ShelfMinimizes, delegate { return Settings; }, Mover.CancelPending, SearchTargets, MoveFromSearch, ShelfFocusFrameReady);
         }
         internal void BeginDisplayDiscovery(TimeSpan duration)
         {
@@ -643,6 +655,7 @@ namespace TaskbarSelect
         }
         void HideFocusIndicator()
         {
+            if (nativeThumbnailPeek != null) nativeThumbnailPeek.Suspend();
             try { if (FocusFrame != null) FocusFrame.Hide(); }
             catch (Exception) { FocusIndicatorError = "Focus indicator unavailable"; }
             if (Administrator != null) Administrator.HideFocus();
@@ -660,6 +673,19 @@ namespace TaskbarSelect
                 return Administrator != null && Administrator.OwnsFocusSurface(candidate, target);
             } catch (Exception) { return false; }
         }
+        bool ShelfFocusFrameReady(IntPtr foreground)
+        {
+            if (foreground == IntPtr.Zero || FocusedWindowNative.Foreground() != foreground) return false;
+            if (FocusFrame == null || FocusAppearance.FrameStyle(Settings.FocusIndicatorStyle) == FocusIndicatorMode.Off) return true;
+            RefreshFocusIndicator();
+            if (FocusedWindowNative.Foreground() != foreground) return false;
+            uint process;
+            if (Administrator != null && Administrator.Active && Native.GetWindowThreadProcessId(foreground, out process) != 0 &&
+                NativeProcessIdentity.RequiresAdministrator(process)) return true;
+            IntPtr frame = FocusFrame.Handle;
+            return frame != IntPtr.Zero && Native.IsWindowVisible(frame) && FocusIndicatorSurface.MarksFocusSurface(frame, foreground);
+        }
+
         internal void RefreshFocusIndicator()
         {
             if (FocusFrame == null || disposed || Settings == null) return;
@@ -679,12 +705,26 @@ namespace TaskbarSelect
                     Native.GetWindowThreadProcessId(FocusedWindowNative.Foreground(), out process);
                     administratorTarget = Administrator.Active && NativeProcessIdentity.RequiresAdministrator(process);
                 }
+                IFocusIndicatorHandoff handoff = shelf == null ? null : shelf.FocusFrameHandoff;
+                if (nativeThumbnailPeek != null) {
+                    try {
+                        nativeThumbnailPeek.Update(Settings, !paused && !Mover.MovementBusy && tilingPicker == null,
+                            shelf != null && shelf.HasPreviewChooser, Administrator.Active);
+                        if (handoff == null) handoff = nativeThumbnailPeek.FocusFrameHandoff;
+                    } catch (Exception) { StopNativeThumbnailPeek(); nativeThumbnailError = "Native thumbnail preview unavailable"; }
+                }
                 FocusFrame.Update((int)FocusAppearance.FrameStyle(Settings.FocusIndicatorStyle), Settings.AccentPreset, paused || administratorTarget,
                     Settings.FocusIndicatorGlow, Settings.FocusIndicatorLighting, Settings.FocusIndicatorFinish,
-                    PinRails == null ? null : new Func<FocusedWindowSnapshot, bool>(PinRails.ReservesFocusCorner));
+                    PinRails == null ? null : new Func<FocusedWindowSnapshot, bool>(PinRails.ReservesFocusCorner),
+                    Mover.HoldFocusForTaskbarMove, handoff);
+                if (nativeThumbnailPeek != null) {
+                    try { nativeThumbnailPeek.CompleteHandoff(FocusFrame.Handle); }
+                    catch (Exception) { StopNativeThumbnailPeek(); nativeThumbnailError = "Native thumbnail preview unavailable"; }
+                }
                 pinFocus = FocusFrame.CurrentVisual;
                 // The authenticated helper owns both HIGH focus and pin cues.
                 FocusIndicatorError = FocusFrame.Error;
+                if (FocusIndicatorError == null) FocusIndicatorError = nativeThumbnailError;
             } catch (Exception) {
                 HideFocusIndicator();
                 pinFocus = null;
@@ -694,6 +734,46 @@ namespace TaskbarSelect
                 if (PinRails != null) PinRails.Update(WindowStateActions.IndicatedPins.Where(pin => pin != null && !pin.HelperOwned).ToArray(),
                     !EffectiveEnabled || previewActivation, pinFocus, Settings.AccentPreset);
             } catch (Exception) { HidePinnedIndicators(); }
+        }
+
+        internal void ServiceNativeThumbnailPeek()
+        {
+            if (!DesktopRuntime || disposed || exitPreparing || nativeThumbnailDependencyUnavailable) return;
+            long now = Stopwatch.GetTimestamp();
+            try {
+                if (nativeThumbnailPeek != null) {
+                    if (nativeThumbnailPeek.TaskbarIsCurrent()) return;
+                    StopNativeThumbnailPeek();
+                }
+                if (!EffectiveEnabled || now < nextNativeThumbnailAttach) return;
+                // Sign-in can start the app before Explorer creates its taskbar.
+                // Only the slow application timer retries a missing shell or hook.
+                nextNativeThumbnailAttach = now + 5L * Stopwatch.Frequency;
+                nativeThumbnailPeek = new NativeThumbnailPeek(delegate(ShelfWindow window) {
+                    return !IsTransientWindow(window.Handle) && !AppCatalog.Matches(Settings.ExcludedApps, window.AppKey) &&
+                        !(Administrator.Active && NativeProcessIdentity.RequiresAdministrator(window.Process));
+                }, appKey => AppCatalog.Matches(Settings.ExcludedApps, appKey));
+                nativeThumbnailError = null;
+            } catch (DllNotFoundException) {
+                NativeThumbnailDependencyFailed();
+            } catch (EntryPointNotFoundException) {
+                NativeThumbnailDependencyFailed();
+            } catch (BadImageFormatException) {
+                NativeThumbnailDependencyFailed();
+            } catch (Exception) {
+                nativeThumbnailError = "Native thumbnail preview unavailable";
+            }
+        }
+        void NativeThumbnailDependencyFailed()
+        {
+            nativeThumbnailDependencyUnavailable = true;
+            nativeThumbnailError = "Native thumbnail preview unavailable";
+        }
+        void StopNativeThumbnailPeek()
+        {
+            var preview = nativeThumbnailPeek;
+            nativeThumbnailPeek = null;
+            if (preview != null) try { preview.Dispose(); } catch (Exception) { }
         }
         void RecoverSelectedLayouts(IEnumerable<SnapCorrectionArea> selected)
         {
@@ -862,6 +942,7 @@ namespace TaskbarSelect
                 throw new InvalidOperationException("Window recovery is not confirmed. Taskbar Select remains paused.");
             disposed = true; StopOwnedSnapInput(); if (ownedSnapKeyboard != null) ownedSnapKeyboard.Dispose();
             Mover.CancelPending(); Enabled = false; Mover.Enabled = false;
+            StopNativeThumbnailPeek();
             if (displayWakeObserver != null) try { displayWakeObserver.Dispose(); } catch (Exception) { }
             if (AdministratorPermissions != null) AdministratorPermissions.Dispose();
             if (Administrator != null) {
@@ -1009,6 +1090,7 @@ namespace TaskbarSelect
                     if (stop.WaitOne(0)) { ExitThread(); return; }
                     controller.ObserveFocus(TaskbarMover.ForegroundWindow());
                     if (show.WaitOne(0)) Open();
+                    controller.ServiceNativeThumbnailPeek();
                     controller.Refresh(false); UpdateStatus();
                 } catch (Exception error) {
                     controller.Enabled = false; controller.Mover.Enabled = false; controller.Mover.CancelPending(); timer.Stop();
@@ -1018,8 +1100,16 @@ namespace TaskbarSelect
             };
             timer.Start();
             focusTimer = new System.Windows.Forms.Timer { Interval = 80 };
-            focusTimer.Tick += delegate { controller.PollSnapIntent(); controller.PollOwnedSnapPrototype(); controller.RefreshFocusIndicator(); };
-            focusTimer.Start();
+            int focusTick = 0;
+            focusTimer.Tick += delegate {
+                int interval = controller.NativeThumbnailPeekActive ? 40 : 80;
+                if (focusTimer.Interval != interval) focusTimer.Interval = interval;
+                if (!controller.NativeThumbnailPeekActive || (++focusTick & 1) == 0) {
+                    controller.PollSnapIntent();
+                    controller.PollOwnedSnapPrototype();
+                }
+                controller.RefreshFocusIndicator();
+            };
             if (!startQuietly && !controller.Settings.StartMinimizedToTray) Open();
             controller.Mover.HookAvailabilityChanged += delegate {
                 if (exiting) return;
@@ -1027,6 +1117,9 @@ namespace TaskbarSelect
                 UpdateStatus();
             };
             controller.Mover.ArmDesktopHooks();
+            controller.ServiceNativeThumbnailPeek();
+            if (controller.NativeThumbnailPeekActive) focusTimer.Interval = 40;
+            focusTimer.Start();
         }
         void UpdateStatus()
         {
@@ -1040,7 +1133,8 @@ namespace TaskbarSelect
             }
             string text = AppProfile.Title + (controller.LayoutRecoveryPending ? " - recovery pending" : controller.Enabled ? " - active" : " - paused");
             if (tray.Text != text) tray.Text = text;
-            if (form != null && !form.IsDisposed) form.UpdateStatus();
+            if (form != null && !form.IsDisposed && form.Visible && form.WindowState != FormWindowState.Minimized)
+                form.UpdateStatus();
         }
         void DisplaySettingsChanged(object sender, EventArgs args) { controller.BeginDisplayDiscovery(TimeSpan.FromSeconds(30)); }
         void PowerModeChanged(object sender, Microsoft.Win32.PowerModeChangedEventArgs args) { controller.BeginDisplayDiscovery(TimeSpan.FromSeconds(30)); }
@@ -1052,6 +1146,7 @@ namespace TaskbarSelect
             // A hidden launcher can suppress the first native ShowWindow call.
             Native.ShowWindowAsync(form.Handle, 8);
             form.Activate();
+            form.UpdateStatus();
         }
         protected override void ExitThreadCore()
         {
@@ -1271,6 +1366,13 @@ namespace TaskbarSelect
             if (args.Length == 1 && args[0] == "--self-test-snap-correction-policy") return SnapCorrectionPolicyTests.RunPureTest();
             if (args.Length == 1 && args[0] == "--self-test-display-wake-policy") return DisplayWakePolicyTests.RunPureTest();
             if (args.Length == 1 && args[0] == "--self-test-wake-recovery-diagnostics") return WakeRecoveryDiagnostics.RunPureTest();
+            if (args.Length == 1 && args[0] == "--self-test-ghost-locator") return ShelfPreviewTests.RunLocatorTester();
+            if (args.Length == 1 && args[0] == "--self-test-ghost-locator-native") return ShelfPreviewTests.RunNativeLocatorTester();
+            if (args.Length == 1 && args[0] == "--self-test-performance") return Tests.RunPerformanceChecks();
+            if (args.Length == 1 && args[0] == "--self-test-bug-hunt") return Tests.RunBugHunt();
+            if (args.Length == 1 && args[0] == "--self-test-bug-hunt-native") return Tests.RunBugHuntNative();
+            if (args.Length == 1 && args[0] == "--self-test-click-reliability") return Tests.RunClickReliability(false);
+            if (args.Length == 1 && args[0] == "--self-test-click-reliability-native") return Tests.RunClickReliability(true);
             int identityExit;
             if (TaskManagerShellIdentity.TryRun(args, out identityExit)) return identityExit;
             // Privileged modes belong only to the separately staged payload.

@@ -12,7 +12,7 @@ namespace TaskbarSelect
     {
         sealed class FakeApi : IShelfThumbnailApi
         {
-            internal int Registered, Released, Updated, RegisterResult, QueryResult, UpdateResult;
+            internal int Registered, Released, Queried, Updated, RegisterResult, QueryResult, UpdateResult;
             internal bool ZeroHandle;
             internal Size SourceSize = new Size(1920, 1080);
             internal Rectangle Bounds;
@@ -30,7 +30,7 @@ namespace TaskbarSelect
                 if (thumbnail != IntPtr.Zero) Live.Add(thumbnail);
                 return RegisterResult;
             }
-            public int Query(IntPtr thumbnail, out Size size) { size = SourceSize; if (OnQuery != null) OnQuery(); return QueryResult; }
+            public int Query(IntPtr thumbnail, out Size size) { Queried++; size = SourceSize; if (OnQuery != null) OnQuery(); return QueryResult; }
             public int Update(IntPtr thumbnail, Rectangle bounds, byte opacity)
             {
                 Updated++; Bounds = bounds; Opacity = opacity;
@@ -45,6 +45,427 @@ namespace TaskbarSelect
         { return new ShelfWindow { Handle = new IntPtr(number), Process = 12, ProcessStarted = 1234, AppKey = "neutral:fixture", AppName = "Neutral fixture", Title = "Neutral window " + number }; }
         static Display DisplayAt(int width, int height)
         { return new Display { Device = "neutral:display", Identity = "neutral:display", X = -width, Y = -height, Width = width, Height = height }; }
+        internal static int RunLocatorTester()
+        {
+            int failures = 0, checks = 0;
+            Action<bool, string> check = delegate(bool passed, string message) {
+                checks++;
+                if (!passed) { failures++; Console.Error.WriteLine(message); }
+            };
+            var source = DisplayAt(1920, 1080);
+            source.Device = @"\\.\DISPLAY4";
+            check(ShelfPreviewAction.FormatLocationLabel(source, false) == "Monitor 4", "The card uses the Windows monitor number.");
+            check(ShelfPreviewAction.FormatLocationLabel(source, true) == "Monitor 4 \u00B7 Minimized", "An iconic window retains its display number.");
+            check(ShelfPreviewAction.FormatLocationLabel(DisplayAt(1920, 1080), false) == String.Empty, "An unknown device never reports a made-up number.");
+            source.Width = 0;
+            check(ShelfPreviewAction.FormatLocationLabel(source, false) == String.Empty, "An inactive display never produces a label.");
+            RunActionLabels(check);
+            RunLocatorVisibilityChecks(check);
+            RunThumbnailReuseChecks(check, true);
+            foreach (int dpi in new[] { 96, 120, 144, 192 })
+            foreach (int width in new[] { 160, 320, 800, 1920 })
+            foreach (int height in new[] { 160, 240, 1080 })
+            foreach (int count in new[] { 1, 2, 5 }) {
+                var display = DisplayAt(width, height);
+                int effectiveDpi = Math.Min(dpi, Math.Min(width, height) * 96 / 160);
+                int bottom = display.Y + display.Height - WindowShelfPolicy.Scale(62, effectiveDpi);
+                var layout = ShelfPreviewLayout.Create(display, effectiveDpi, bottom, count, true);
+                string fixture = String.Format(" ({0}x{1}, {2} DPI, {3} windows)", width, height, effectiveDpi, count);
+                check(WindowShelfPolicy.Bounds(display).Contains(layout.Bounds) && layout.Bounds.Bottom <= bottom,
+                    "Preview stays above its Ghost Bar" + fixture);
+                check(layout.Pages * layout.Capacity >= count, "Each grouped window stays reachable" + fixture);
+                for (int slot = 0; slot < layout.Capacity; slot++) {
+                    Rectangle preview = ShelfPreviewLayout.AspectFit(new Size(1920, 1080), layout.Image(slot));
+                    Rectangle caption = layout.Title(slot, preview);
+                    check(!preview.IsEmpty && layout.Tile(slot).Contains(caption) && caption.Top > preview.Bottom,
+                        "Caption stays within its card and below the thumbnail" + fixture);
+                    int top = caption.Top;
+                    for (int row = 0; row < 3; row++) {
+                        Rectangle line = ShelfPreviewAction.LocatorCaptionRow(caption, row);
+                        check(line.Top == top && line.Height > 0 && caption.Contains(line), "Caption rows fit without overlap" + fixture);
+                        top = line.Bottom;
+                    }
+                    check(top == caption.Bottom, "Caption rows fill the available height" + fixture);
+                }
+            }
+            Console.WriteLine("Ghost Bar locator: {0}/{1} focused checks passed.", checks - failures, checks);
+            return failures == 0 ? 0 : 1;
+        }
+
+        static void RunThumbnailReuseChecks(Action<bool, string> check, bool reportCounts)
+        {
+            const int cards = 4, refreshes = 11;
+            var api = new FakeApi();
+            var thumbnails = new List<ShelfThumbnail>();
+            var bounds = new Rectangle(10, 20, 200, 120);
+            try {
+                for (int slot = 0; slot < cards; slot++)
+                    thumbnails.Add(new ShelfThumbnail(api, new IntPtr(42), Window(slot + 1), delegate { return true; }));
+                for (int tick = 0; tick < refreshes; tick++)
+                    foreach (var thumbnail in thumbnails) thumbnail.Refresh(bounds);
+                check(api.Registered == cards && api.Queried == cards * refreshes && api.Updated == cards,
+                    "Stable preview refreshes still query source geometry but only publish the first frame.");
+                if (reportCounts)
+                    Console.WriteLine("Ghost Bar stable previews: {0} native property writes for {1} card refreshes.", api.Updated, api.Queried);
+            } finally {
+                foreach (var thumbnail in thumbnails) thumbnail.Dispose();
+            }
+            check(api.Live.Count == 0 && api.Released == cards, "Closing stable previews releases every registration.");
+
+            api = new FakeApi();
+            bool valid = true;
+            using (var thumbnail = new ShelfThumbnail(api, new IntPtr(42), Window(9), delegate { return valid; })) {
+                thumbnail.Refresh(bounds);
+                Rectangle fit = thumbnail.Destination;
+                check(thumbnail.Present(fit, 255) && api.Updated == 1, "An unchanged animation frame needs no native update.");
+                check(thumbnail.Present(fit, 0) && api.Updated == 2 && api.Opacity == 0,
+                    "Zero opacity still hides the live preview.");
+                var moved = fit;
+                moved.Offset(13, 5);
+                check(thumbnail.Present(moved, 200) && api.Updated == 3 && api.Bounds == moved && api.Opacity == 200 &&
+                    thumbnail.Destination == fit, "Animating a live thumbnail preserves its canonical fitted bounds.");
+                thumbnail.Refresh(bounds);
+                check(api.Updated == 4 && api.Bounds == fit && api.Opacity == 255,
+                    "A refresh restores the full preview after changed animation properties.");
+                api.SourceSize = new Size(600, 1000);
+                thumbnail.Refresh(bounds);
+                check(api.Updated == 5 && api.Bounds != fit, "A changed source aspect ratio publishes new native bounds.");
+                api.QueryResult = -1;
+                thumbnail.Refresh(bounds);
+                check(!thumbnail.Available && !thumbnail.Invalid && api.Live.Count == 0, "A native query failure releases the registration.");
+                api.QueryResult = 0;
+                thumbnail.Refresh(bounds);
+                check(thumbnail.Available && api.Registered == 2 && api.Updated == 6,
+                    "A replacement registration receives its own properties even when its geometry is unchanged.");
+                api.OnQuery = delegate { valid = false; };
+                thumbnail.Refresh(bounds);
+                check(thumbnail.Invalid && !thumbnail.Available && api.Updated == 6 && api.Live.Count == 0,
+                    "Identity invalidation during an unchanged refresh still releases the registration.");
+            }
+        }
+
+        static void RunLocatorVisibilityChecks(Action<bool, string> check)
+        {
+            var screen = new Rectangle(-200, 0, 200, 200);
+            var frame = new Rectangle(-175, 20, 150, 100);
+            Rectangle[][] edges = ShelfLocationOutline.VisibleEdges(frame, screen, 4,
+                new[] { new Rectangle(-120, 35, 40, 45) });
+            check(Array.TrueForAll(edges, edge => edge.Length == 1),
+                "A window covering only the interior leaves every outline edge visible.");
+            edges = ShelfLocationOutline.VisibleEdges(frame, screen, 4, new[] { new Rectangle(-120, 12, 40, 28) });
+            check(edges[0].Length == 2 && edges[0][0].Right == -120 && edges[0][1].Left == -80 && edges[1].Length == 1,
+                "A top edge is split around an occluding window.");
+            edges = ShelfLocationOutline.VisibleEdges(frame, screen, 4, new[] { new Rectangle(-180, 50, 30, 20) });
+            check(edges[2].Length == 2 && edges[2][0].Bottom == 50 && edges[2][1].Top == 70 && edges[3].Length == 1,
+                "A vertical edge is split around an occluding window.");
+            edges = ShelfLocationOutline.VisibleEdges(frame, screen, 4,
+                new[] { new Rectangle(-180, 10, 105, 120), new Rectangle(-85, 10, 70, 120) });
+            check(Array.TrueForAll(edges, edge => edge.Length == 0), "Two overlapping windows can cover every source edge.");
+            edges = ShelfLocationOutline.VisibleEdges(new Rectangle(-175, 20, 250, 100), screen, 4, new Rectangle[0]);
+            check(edges[0].Length == 1 && edges[0][0].Right == screen.Right && edges[1].Length == 1 &&
+                edges[2].Length == 1 && edges[3].Length == 0, "A spanning window retains its visible edges on the source display.");
+
+            var hover = new ShelfLocationHover();
+            var initialForeground = new IntPtr(10);
+            var nextForeground = new IntPtr(20);
+            hover.Reset(initialForeground);
+            check(hover.Update(0, initialForeground, false), "Quiet hover outlines the selected window.");
+            check(!hover.Update(0, nextForeground, false) && hover.Update(0, nextForeground, false),
+                "An incidental foreground change pauses then resumes the same hover.");
+            check(!hover.Update(0, nextForeground, true) && !hover.Update(0, nextForeground, false),
+                "A click keeps the outline hidden until the pointer leaves the slot.");
+            check(!hover.Update(-1, nextForeground, false) && hover.Update(0, nextForeground, false),
+                "Moving off the card clears click suppression.");
+        }
+
+        internal static int RunNativeLocatorTester()
+        {
+            int failures = 0, checks = 0;
+            Action<bool, string> check = delegate(bool passed, string message) {
+                checks++;
+                if (!passed) { failures++; Console.Error.WriteLine(message); }
+            };
+            Native.SetProcessDpiAwarenessContext(new IntPtr(-4));
+            var display = Native.Displays().Find(d => d.Primary);
+            var bounds = new Rectangle(display.X + 60, display.Y + 60, 320, 220);
+            RunNativeLocatorStack(bounds, display.Device, false, check);
+            RunNativeLocatorStack(bounds, display.Device, true, check);
+            RunNativeMinimizedLocator(bounds, display.Device, check);
+            RunNativeThumbnailPeek(bounds, display, check);
+            RunNativeThumbnailRightClick(display, check);
+            Console.WriteLine("Ghost Bar locator native: {0}/{1} checks passed.", checks - failures, checks);
+            return failures == 0 ? 0 : 1;
+        }
+
+        static void RunNativeThumbnailPeek(Rectangle bounds, Display display, Action<bool, string> check)
+        {
+            using (var source = new LocatorTestFixture(bounds, false)) {
+                source.Show();
+                Application.DoEvents();
+                IntPtr handle = source.Handle;
+                IntPtr foreground = TaskbarMover.ForegroundWindow();
+                uint pid;
+                Native.GetWindowThreadProcessId(handle, out pid);
+                var window = new ShelfWindow {
+                    Handle = handle, Process = pid, ProcessStarted = NativeProcessIdentity.Started(pid),
+                    AppKey = "neutral:thumbnail-peek", AppName = "Neutral fixture", Title = "Ghost Bar thumbnail hover fixture"
+                };
+                var placement = new WindowHistory.ObservationApi().Placement;
+                var before = placement(handle);
+                int selected = 0;
+                var api = new FakeApi { SourceSize = new Size(400, 900) };
+                int bottom = display.Y + display.Height - 100;
+                using (var chooser = new ShelfPreviewChooser(new List<ShelfWindow> { window }, display, 96, bottom, null,
+                    candidate => WindowShelfPolicy.SameWindow(candidate, window), delegate { selected++; }, api, true)) {
+                    var frameOn = Settings.CreateFresh();
+                    var frameOff = frameOn.Copy();
+                    frameOff.FocusIndicatorStyle = (int)FocusIndicatorMode.Off;
+                    chooser.SetPeekFrameSettings(frameOn);
+                    var layout = chooser.LayoutInfo;
+                    var icon = new Rectangle(layout.Bounds.Left + (layout.Bounds.Width - 32) / 2, bottom + 20, 32, 32);
+                    chooser.SetRevealOrigin(icon);
+                    chooser.Show();
+                    SetHitTestFrame(chooser, 1);
+
+                    var fit = chooser.PreviewBounds(0);
+                    Point thumbnail = Center(fit); thumbnail.Offset(layout.Bounds.Location);
+                    Point caption = Center(layout.Title(0, fit)); caption.Offset(layout.Bounds.Location);
+                    Point gutter = new Point(layout.Image(0).Left + 1, fit.Top + fit.Height / 2); gutter.Offset(layout.Bounds.Location);
+                    Action<Point, MouseButtons, long> poll = (point, buttons, now) => chooser.UpdateLocationInput(point, buttons, foreground, now);
+                    const int dwell = ShelfPeekDwell.DelayMilliseconds;
+
+                    poll(Center(icon), MouseButtons.None, 0);
+                    poll(Center(icon), MouseButtons.None, dwell);
+                    check(!chooser.PeekVisible, "Dwelling on the Ghost Bar icon opens no full-size peek.");
+                    poll(caption, MouseButtons.None, 2 * dwell);
+                    poll(caption, MouseButtons.None, 3 * dwell);
+                    check(!chooser.PeekVisible, "Dwelling on the card caption opens no full-size peek.");
+                    poll(gutter, MouseButtons.None, 4 * dwell);
+                    poll(gutter, MouseButtons.None, 5 * dwell);
+                    check(!chooser.PeekVisible, "Dwelling in the thumbnail's letterbox opens no full-size peek.");
+
+                    poll(thumbnail, MouseButtons.None, 6 * dwell);
+                    poll(thumbnail, MouseButtons.None, 7 * dwell - 1);
+                    check(!chooser.PeekVisible, "Entering the fitted thumbnail waits for the full peek dwell.");
+                    poll(thumbnail, MouseButtons.None, 7 * dwell);
+                    check(chooser.PeekVisible, "A settled thumbnail gets a full-size native peek after dwell.");
+                    var peek = (ShelfPeek)Field(chooser, "peek");
+                    var host = peek.WindowHandle;
+                    var frame = peek.PreviewFrameHandle;
+                    check(frame != IntPtr.Zero, "Focus frame On shows a native border around the Ghost Bar peek.");
+                    chooser.SetPeekFrameSettings(frameOff);
+                    check(!peek.HasPreviewFrame && !Native.IsWindow(frame) && host != IntPtr.Zero && peek.WindowHandle == host,
+                        "Turning Focus frame Off destroys the existing outline and preserves the same live preview.");
+                    chooser.SetPeekFrameSettings(frameOn);
+                    check(peek.HasPreviewFrame && peek.WindowHandle == host,
+                        "Turning Focus frame back On frames the same open preview.");
+                    chooser.SetPeekFrameSettings(frameOff);
+                    poll(caption, MouseButtons.None, 8 * dwell);
+                    check(!chooser.PeekVisible, "Moving from the image to the caption on the same card hides the peek immediately.");
+
+                    poll(thumbnail, MouseButtons.None, 9 * dwell);
+                    poll(thumbnail, MouseButtons.None, 10 * dwell);
+                    check(chooser.PeekVisible, "Re-entering the image starts a new peek after dwell.");
+                    poll(thumbnail, MouseButtons.Left, 10 * dwell + 1);
+                    check(!chooser.PeekVisible && selected == 0, "Pressing on the image hides the peek without selecting the source.");
+                    check(before.HasValue && before.Equals(placement(handle)) && Native.IsWindowVisible(handle) && !IsIconic(handle),
+                        "Thumbnail hover leaves the source visible at its original placement and show state.");
+                    check(TaskbarMover.ForegroundWindow() == foreground, "Thumbnail hover preserves the foreground window.");
+
+                    const uint rightDown = 0x0204, rightUp = 0x0205;
+                    Point clientThumbnail = chooser.PointToClient(thumbnail);
+                    int focusRequests = 0;
+                    bool beganHandoff = false;
+                    const long handoffTime = 20 * dwell;
+                    chooser.FocusInPlace = candidate => {
+                        focusRequests++;
+                        beganHandoff = chooser.BeginFocusHandoff(candidate, foreground, handoffTime);
+                    };
+                    poll(caption, MouseButtons.None, 10 * dwell + 2);
+                    poll(thumbnail, MouseButtons.None, 10 * dwell + 3);
+                    poll(thumbnail, MouseButtons.None, 11 * dwell + 3);
+                    IntPtr beforeCaptureLoss = peek.WindowHandle;
+                    SendMessage(chooser.Handle, rightDown, new IntPtr(2), Position(clientThumbnail));
+                    check(beforeCaptureLoss != IntPtr.Zero && peek.WindowHandle == beforeCaptureLoss && chooser.Capture,
+                        "Right press on the hovered thumbnail preserves its existing peek window.");
+                    chooser.Capture = false;
+                    SendMessage(chooser.Handle, rightUp, IntPtr.Zero, Position(clientThumbnail));
+                    check(!chooser.PeekVisible && focusRequests == 0, "Capture loss releases the held peek and cancels right-click focus.");
+
+                    Native.ShowWindowAsync(handle, 7); // SW_SHOWMINNOACTIVE
+                    Application.DoEvents();
+                    foreground = TaskbarMover.ForegroundWindow();
+                    before = placement(handle);
+                    check(IsIconic(handle) && Native.IsWindowVisible(handle), "The thumbnail source starts its next hover visibly minimized.");
+                    poll(caption, MouseButtons.None, 11 * dwell + 4);
+                    poll(thumbnail, MouseButtons.None, 12 * dwell);
+                    poll(thumbnail, MouseButtons.None, 13 * dwell - 1);
+                    check(!chooser.PeekVisible, "A minimized thumbnail waits for the full peek dwell.");
+                    poll(thumbnail, MouseButtons.None, 13 * dwell);
+                    check(chooser.PeekVisible, "A settled minimized thumbnail gets the native peek through the chooser.");
+                    check(before.HasValue && before.Equals(placement(handle)) && Native.IsWindowVisible(handle) && IsIconic(handle) && selected == 0,
+                        "Peeking keeps the source minimized at the same placement without selecting it.");
+                    check(TaskbarMover.ForegroundWindow() == foreground, "Peeking at a minimized source preserves the foreground window.");
+                    poll(caption, MouseButtons.None, 14 * dwell);
+                    check(!chooser.PeekVisible, "Leaving the minimized thumbnail dismisses the peek.");
+
+                    poll(thumbnail, MouseButtons.None, 15 * dwell);
+                    poll(thumbnail, MouseButtons.None, 16 * dwell);
+                    IntPtr heldWindow = peek.WindowHandle;
+                    SendMessage(chooser.Handle, rightDown, new IntPtr(2), Position(clientThumbnail));
+                    poll(thumbnail, MouseButtons.Right, 16 * dwell + 1);
+                    check(heldWindow != IntPtr.Zero && peek.WindowHandle == heldWindow && focusRequests == 0,
+                        "A held right press on the minimized thumbnail keeps the existing preview through pointer polling.");
+                    SendMessage(chooser.Handle, rightUp, IntPtr.Zero, Position(clientThumbnail));
+                    poll(Center(icon), MouseButtons.None, 16 * dwell + 2);
+                    check(beganHandoff && focusRequests == 1 && selected == 0 && peek.WindowHandle == heldWindow && !peek.HasPreviewFrame,
+                        "With Focus frame Off, right release starts focus handoff with the same unframed preview after pointer exit.");
+                    check(chooser.KeepFocusHandoff(foreground, handoffTime + 1),
+                        "The handoff can wait for asynchronous focus on the original foreground.");
+                    check(chooser.KeepFocusHandoff(handle, handoffTime + 2),
+                        "A foreground notification can precede the minimized source becoming visible at its restored bounds.");
+                    check(!chooser.KeepFocusHandoff(chooser.Handle, handoffTime + 3) &&
+                        !chooser.KeepFocusHandoff(foreground, handoffTime + ShelfFocusHandoff.TimeoutMilliseconds),
+                        "An unrelated foreground or the handoff deadline tells the manager to release the peek.");
+                    check(before.Equals(placement(handle)) && IsIconic(handle) && TaskbarMover.ForegroundWindow() == foreground,
+                        "The handoff fixture leaves the minimized source and foreground unchanged.");
+                    chooser.Dispose();
+                    check(heldWindow != IntPtr.Zero && !Native.IsWindow(heldWindow) && !chooser.PeekVisible,
+                        "Disposing the chooser removes the retained peek window.");
+                }
+            }
+        }
+
+        static void RunNativeLocatorStack(Rectangle bounds, string device, bool topmost, Action<bool, string> check)
+        {
+            var context = topmost ? " (always-on-top)" : " (normal)";
+            var partial = new Rectangle(bounds.Left + 100, bounds.Top - 10, 110, 85);
+            using (var window = new LocatorTestFixture(bounds, topmost))
+            using (var cover = new LocatorTestFixture(partial, topmost))
+            using (var outline = new ShelfLocationOutline()) {
+                window.Show();
+                Native.ShowWindowAsync(window.Handle, 8);
+                Application.DoEvents();
+                Rectangle originalBounds = window.Bounds;
+                IntPtr foreground = TaskbarMover.ForegroundWindow();
+                uint pid;
+                Native.GetWindowThreadProcessId(window.Handle, out pid);
+                var source = new ShelfWindow {
+                    Handle = window.Handle, Process = pid, ProcessStarted = NativeProcessIdentity.Started(pid), AppKey = "neutral:locator"
+                };
+                check(outline.Show(source, device, Color.MediumAquamarine),
+                    "An uncovered owned window gets a native outline" + context + ". " + outline.LastResult);
+                check(outline.Show(source, device, Color.MediumAquamarine, allowOutline: false) &&
+                    outline.MonitorCueHandle != IntPtr.Zero && outline.LastResult == "monitor cue",
+                    "Focus frame Off replaces the fallback outline with the location badge" + context + ".");
+                cover.Show();
+                Native.ShowWindowAsync(cover.Handle, 8);
+                Application.DoEvents();
+                check(outline.Show(source, device, Color.MediumAquamarine),
+                    "A partly covered owned window retains its visible outline" + context + ". " + outline.LastResult);
+                cover.Bounds = Rectangle.Inflate(bounds, 8, 8);
+                Application.DoEvents();
+                check(!outline.Show(source, device, Color.MediumAquamarine) && outline.MonitorCueHandle == IntPtr.Zero &&
+                    outline.LastResult.StartsWith("no visible edges", StringComparison.Ordinal),
+                    "A fully covered owned window has no native outline" + context + ". " + outline.LastResult);
+                cover.Hide();
+                Application.DoEvents();
+                check(outline.Show(source, device, Color.MediumAquamarine),
+                    "The native outline returns when the covering window is hidden" + context + ". " + outline.LastResult);
+                check(!outline.Show(source, "neutral:other-screen", Color.MediumAquamarine), "A mismatched monitor does not display an outline" + context + ".");
+                check(TaskbarMover.ForegroundWindow() == foreground, "The test and outline preserve the active window" + context + ".");
+                check(window.Bounds == originalBounds && window.WindowState == FormWindowState.Normal,
+                    "Drawing the outline preserves the source position and show state" + context + ".");
+            }
+        }
+
+        static void RunNativeMinimizedLocator(Rectangle bounds, string device, Action<bool, string> check)
+        {
+            using (var window = new LocatorTestFixture(bounds, false))
+            using (var outline = new ShelfLocationOutline()) {
+                window.Show();
+                IntPtr handle = window.Handle;
+                Application.DoEvents();
+                IntPtr foreground = TaskbarMover.ForegroundWindow();
+                uint pid;
+                Native.GetWindowThreadProcessId(handle, out pid);
+                var source = new ShelfWindow {
+                    Handle = handle, Process = pid, ProcessStarted = NativeProcessIdentity.Started(pid), AppKey = "neutral:locator"
+                };
+                var stale = new ShelfWindow {
+                    Handle = handle, Process = pid, ProcessStarted = source.ProcessStarted + 1, AppKey = source.AppKey
+                };
+                var accent = Color.MediumAquamarine;
+                var placement = new WindowHistory.ObservationApi().Placement;
+
+                Native.ShowWindowAsync(handle, 7); // SW_SHOWMINNOACTIVE
+                Application.DoEvents();
+                check(IsIconic(handle) && Native.IsWindowVisible(handle), "The owned source starts as an ordinary visible minimized window.");
+                var before = placement(handle);
+                check(outline.Show(source, device, accent), "An ordinary minimized window gets a monitor cue. " + outline.LastResult);
+                IntPtr cue = outline.MonitorCueHandle;
+                Native.Rect cueBounds;
+                Native.MonitorInfo monitor;
+                check(cue != IntPtr.Zero && Native.IsWindowVisible(cue) &&
+                    Native.GetWindowRect(cue, out cueBounds) && Native.TryMonitor(device, out monitor) &&
+                    cueBounds.Right > cueBounds.Left && cueBounds.Bottom > cueBounds.Top &&
+                    cueBounds.Left >= monitor.Work.Left && cueBounds.Top >= monitor.Work.Top &&
+                    cueBounds.Right <= monitor.Work.Right && cueBounds.Bottom <= monitor.Work.Bottom,
+                    "The minimized cue is visible inside the source monitor's work area.");
+                check(before.HasValue && before.Equals(placement(handle)) && IsIconic(handle) &&
+                    Native.IsWindowVisible(handle) && TaskbarMover.ForegroundWindow() == foreground,
+                    "Showing the cue preserves the minimized source's placement, visibility and foreground.");
+
+                check(!outline.Show(stale, device, accent) && outline.MonitorCueHandle == IntPtr.Zero &&
+                    !Native.IsWindowVisible(cue), "A stale process lifetime clears the visible cue.");
+                check(outline.Show(source, device, accent), "A valid minimized source can show its cue again.");
+                cue = outline.MonitorCueHandle;
+                check(!outline.Show(source, "neutral:other-screen", accent) && outline.MonitorCueHandle == IntPtr.Zero &&
+                    !Native.IsWindowVisible(cue), "A mismatched monitor clears the visible cue.");
+
+                Native.ShowWindowAsync(handle, 0); // SW_HIDE
+                Application.DoEvents();
+                check(IsIconic(handle) && !Native.IsWindowVisible(handle), "The owned source is hidden while it remains minimized.");
+                before = placement(handle);
+                check(outline.Show(source, device, accent) && outline.MonitorCueHandle != IntPtr.Zero &&
+                    Native.IsWindowVisible(outline.MonitorCueHandle), "A hidden minimized source still gets a monitor cue. " + outline.LastResult);
+                check(before.HasValue && before.Equals(placement(handle)) && IsIconic(handle) &&
+                    !Native.IsWindowVisible(handle) && TaskbarMover.ForegroundWindow() == foreground,
+                    "Showing the hidden source's cue preserves its placement, visibility and foreground.");
+                cue = outline.MonitorCueHandle;
+                outline.Hide();
+                check(outline.MonitorCueHandle == IntPtr.Zero && !Native.IsWindowVisible(cue), "Ending hover hides the monitor cue.");
+                check(outline.Show(source, device, accent), "A hidden minimized source can show its cue again.");
+                cue = outline.MonitorCueHandle;
+
+                Native.ShowWindowAsync(handle, 4); // SW_SHOWNOACTIVATE
+                Application.DoEvents();
+                check(!IsIconic(handle) && Native.IsWindowVisible(handle), "The owned source returns to its visible normal state.");
+                check(outline.Show(source, device, accent) && outline.MonitorCueHandle == IntPtr.Zero &&
+                    !Native.IsWindowVisible(cue), "The real outline replaces the monitor cue after restore. " + outline.LastResult);
+                check(TaskbarMover.ForegroundWindow() == foreground, "The minimized locator sequence preserves foreground.");
+            }
+        }
+
+        sealed class LocatorTestFixture : Form
+        {
+            readonly bool topmost;
+            internal LocatorTestFixture(Rectangle bounds, bool topmost)
+            {
+                this.topmost = topmost;
+                Text = "Ghost Bar outline test fixture";
+                ShowInTaskbar = false;
+                FormBorderStyle = FormBorderStyle.None;
+                StartPosition = FormStartPosition.Manual;
+                Bounds = bounds;
+            }
+            protected override bool ShowWithoutActivation { get { return true; } }
+            protected override CreateParams CreateParams
+            {
+                get { var parameters = base.CreateParams; parameters.ExStyle |= 0x08000080 | (topmost ? 8 : 0); return parameters; }
+            }
+        }
+
         internal static void Run(Action<bool, string> assert)
         {
             assert(Marshal.SizeOf(typeof(ShelfDwmApi.Properties)) == 48, "DWM thumbnail properties have the native 48-byte layout");
@@ -56,6 +477,7 @@ namespace TaskbarSelect
                 "DWM updates include explicit visibility, opacity and full-source aspect-fit destination coordinates");
             RunMotion(assert);
             RunActionLabels(assert);
+            RunThumbnailReuseChecks(assert, false);
 
             foreach (int dpi in new[] { 96, 120, 144, 192, 288, 384 })
             foreach (int width in new[] { 160, 320, 800, 1920, 3840 })
@@ -111,7 +533,7 @@ namespace TaskbarSelect
             assert(thumbnail.Available && api.Registered == 1 && api.Updated == 1 && api.Target == new IntPtr(20) && api.Source == window.Handle,
                 "Preview explicitly registers and updates the source into its top-level owner");
             thumbnail.Refresh(two.Image(0));
-            assert(api.Registered == 1 && api.Updated == 2, "Periodic geometry/identity refresh reuses the current registration");
+            assert(api.Registered == 1 && api.Queried == 2 && api.Updated == 1, "Periodic geometry/identity refresh reuses the current registration and properties");
             api.SourceSize = new Size(600, 1000); thumbnail.Refresh(two.Image(0));
             assert(api.Bounds == ShelfPreviewLayout.AspectFit(api.SourceSize, two.Image(0)), "Source resize updates the aspect-fit destination");
             valid = false; thumbnail.Refresh(two.Image(0));
@@ -396,7 +818,13 @@ namespace TaskbarSelect
                     expected.Offset(final.X - host.X, final.Y - host.Y);
                     assert(api.LastBounds[retained] != expected && api.LastOpacity[retained] < 255,
                         "Failure regression begins with an actual partial-scale partial-opacity retained thumbnail");
-                    api.FailedUpdateHandle = new IntPtr(failedSlot + 1); Invoke(chooser, "ApplyMotion");
+                    api.FailedUpdateHandle = new IntPtr(failedSlot + 1);
+                    int updates = api.Updated;
+                    Invoke(chooser, "ApplyMotion");
+                    assert(api.Updated == updates && api.Live.Count == 2,
+                        "Presenting the same animation frame preserves both registrations without another DWM update");
+                    SetField(chooser, "visibility", 0.60);
+                    Invoke(chooser, "ApplyMotion");
                     assert(api.Live.Count == 1 && api.Live.Contains(retained) && api.Released == 1 && api.Registered == 2,
                         "A native animation failure releases only the failing registration without re-registering retained sources");
                     assert(api.LastBounds[retained] == expected && api.LastOpacity[retained] == 255,
@@ -643,6 +1071,133 @@ namespace TaskbarSelect
             SendMessage(chooser.Handle, 0x0201, new IntPtr(1), Position(point));
             SendMessage(chooser.Handle, 0x0202, IntPtr.Zero, Position(point));
         }
+        static void SetHitTestFrame(ShelfPreviewChooser chooser, double visibility)
+        {
+            ((System.Windows.Forms.Timer)Field(chooser, "animation")).Stop();
+            ((ShelfPreviewMotion)Field(chooser, "motion")).Reset(visibility);
+            SetField(chooser, "visibility", visibility);
+            Invoke(chooser, "ApplyMotion");
+        }
+        static IntPtr NativeHit(ShelfPreviewChooser chooser, Point screenPoint)
+        { return SendMessage(chooser.Handle, 0x0084, IntPtr.Zero, Position(screenPoint)); }
+        static void RunNativeThumbnailRightClick(Display display, Action<bool, string> check)
+        {
+            const int rightDown = 0x0204, rightUp = 0x0205, leftUp = 0x0202, mouseMove = 0x0200;
+            var api = new FakeApi();
+            var windows = new List<ShelfWindow> { Window(901), Window(902), Window(903), Window(904), Window(905) };
+            var focused = new List<IntPtr>();
+            var selected = new List<IntPtr>();
+            bool valid = true;
+            using (var chooser = new ShelfPreviewChooser(windows, display, 96, display.Y + display.Height - 100, null,
+                candidate => valid, candidate => selected.Add(candidate.Handle), api, true)) {
+                chooser.FocusInPlace = candidate => focused.Add(candidate.Handle);
+                var layout = chooser.LayoutInfo;
+                var icon = new Rectangle(layout.Bounds.Left - 44, layout.Bounds.Bottom + 25, 40, 40);
+                chooser.SetRevealOrigin(icon);
+                chooser.Show();
+                SetHitTestFrame(chooser, 1);
+                Point first = Center((Rectangle)Invoke(chooser, "VisualBounds", layout.Tile(0)));
+                Point away = new Point(first.X + layout.Tile(0).Width, first.Y);
+                Point next = Center((Rectangle)Invoke(chooser, "VisualBounds", layout.Next));
+                Action<uint, int, Point> send = (message, buttons, point) =>
+                    SendMessage(chooser.Handle, message, new IntPtr(buttons), Position(point));
+                Action<Point> rightClick = point => { send(rightDown, 2, point); send(rightUp, 0, point); };
+
+                send(rightDown, 2, first);
+                check(chooser.Capture && focused.Count == 0, "A right press captures the card without activating it.");
+                send(rightUp, 0, first);
+                check(!chooser.Capture && focused.Count == 1 && focused[0] == windows[0].Handle && selected.Count == 0,
+                    "A completed native right click invokes only the in-place action for the pressed window.");
+
+                send(rightDown, 2, first);
+                send(mouseMove, 2, away);
+                send(mouseMove, 2, first);
+                send(rightUp, 0, first);
+                check(focused.Count == 1, "Dragging away and back cancels the native right click.");
+                send(rightDown, 2, first);
+                send(rightUp, 0, away);
+                check(focused.Count == 1, "Releasing a right press outside its card does not focus a window.");
+                send(rightDown, 2, first);
+                chooser.Capture = false;
+                send(rightUp, 0, first);
+                check(focused.Count == 1, "Losing capture cancels the native right click.");
+                send(rightDown, 2, first);
+                send(leftUp, 2, first);
+                send(rightUp, 0, first);
+                check(focused.Count == 1 && selected.Count == 0, "A mismatched release cannot activate either action.");
+
+                rightClick(next);
+                rightClick(chooser.PointToClient(Center(icon)));
+                check(focused.Count == 1 && selected.Count == 0 && chooser.Page == 0 &&
+                    NativeHit(chooser, Center(icon)) == new IntPtr(-1),
+                    "Right-clicking a pager or the click-through Ghost Bar icon selects nothing.");
+                Click(chooser, first);
+                chooser.AccessibilityObject.GetChild(0).DoDefaultAction();
+                check(focused.Count == 1 && selected.Count == 2 && selected.TrueForAll(handle => handle == windows[0].Handle),
+                    "Left click and the accessible default action still use ordinary selection.");
+                Click(chooser, next);
+                check(chooser.Page == 1 && selected.Count == 2 && focused.Count == 1, "Left click still advances the pager.");
+                chooser.ChangePage(-1);
+                valid = false;
+                rightClick(first);
+                check(focused.Count == 1 && selected.Count == 2, "The right action revalidates its window before focusing.");
+            }
+            check(api.Live.Count == 0, "The owned right-click fixture releases its preview registrations.");
+        }
+        internal static void RunAnimatedHitTesting(Action<bool, string> assert)
+        {
+            // Only this test's nonactivating preview is created. The thumbnail
+            // API is fake, and hit-test/click messages go directly to its HWND.
+            Rectangle work = Screen.PrimaryScreen.WorkingArea;
+            var display = new Display { Device = "owned:preview-test", Identity = "owned:preview-test",
+                X = work.X, Y = work.Y, Width = work.Width, Height = work.Height };
+            var windows = new List<ShelfWindow> { Window(901), Window(902) };
+            foreach (bool locator in new[] { false, true })
+            foreach (int dpi in new[] { 96, 144, 192 }) {
+                var api = new FakeApi();
+                var selected = new List<IntPtr>();
+                IntPtr foreground = TaskbarMover.ForegroundWindow();
+                using (var chooser = new ShelfPreviewChooser(windows, display, dpi, work.Bottom - 100, null,
+                    delegate { return true; }, window => selected.Add(window.Handle), api, locator)) {
+                    Rectangle final = chooser.LayoutInfo.Bounds;
+                    var icon = new Rectangle(final.Left - 44, final.Bottom + 25, 40, 40);
+                    chooser.SetRevealOrigin(icon);
+                    chooser.Show(); Native.ShowWindowAsync(chooser.Handle, 8);
+                    Application.DoEvents();
+                    SetHitTestFrame(chooser, 0.1);
+                    var moving = (Rectangle)Invoke(chooser, "VisualBounds", chooser.PreviewBounds(1));
+                    var movingScreenPoint = chooser.PointToScreen(Center(moving));
+                    assert(chooser.Visible && !final.Contains(movingScreenPoint) && !icon.Contains(movingScreenPoint),
+                        "The visible animated thumbnail lies outside the settled chooser and source icon");
+                    IntPtr animatedHit = NativeHit(chooser, movingScreenPoint);
+                    assert(animatedHit == new IntPtr(1), "Native hit testing claims a visible animated thumbnail below the final layout");
+                    assert(NativeHit(chooser, Center(icon)) == new IntPtr(-1),
+                        "The actual Ghost Bar icon remains click-through beneath a revealing preview");
+                    var emptyBridge = new Point(chooser.Right - 2, icon.Top);
+                    assert(chooser.Bounds.Contains(emptyBridge) && NativeHit(chooser, emptyBridge) == new IntPtr(-1),
+                        "The undrawn union area remains click-through during reveal");
+                    if (animatedHit == new IntPtr(1)) Click(chooser, chooser.PointToClient(movingScreenPoint));
+                    assert(selected.Count == 1 && selected[0] == windows[1].Handle,
+                        "The first click on the visibly moving thumbnail reaches the intended window");
+
+                    SetHitTestFrame(chooser, 1);
+                    var firstTile = (Rectangle)Invoke(chooser, "VisualBounds", chooser.LayoutInfo.Tile(0));
+                    var secondTile = (Rectangle)Invoke(chooser, "VisualBounds", chooser.LayoutInfo.Tile(1));
+                    Point first = Center(firstTile), second = Center(secondTile);
+                    assert(NativeHit(chooser, chooser.PointToScreen(first)) == new IntPtr(1),
+                        "The settled preview remains a native click target");
+                    Point gutter = new Point(firstTile.Right, first.Y);
+                    assert(gutter.X < secondTile.Left && NativeHit(chooser, chooser.PointToScreen(gutter)) == new IntPtr(-1),
+                        "The blank gutter between settled cards passes pointer input through");
+                    SendMessage(chooser.Handle, 0x0201, new IntPtr(1), Position(first));
+                    SendMessage(chooser.Handle, 0x0200, new IntPtr(1), Position(second));
+                    SendMessage(chooser.Handle, 0x0202, IntPtr.Zero, Position(first));
+                    assert(selected.Count == 1, "Starting and ending on the same card after a drag cannot select a window");
+                    assert(TaskbarMover.ForegroundWindow() == foreground, "Animated hit tests and owned clicks leave foreground focus unchanged");
+                }
+                assert(api.Live.Count == 0 && api.Registered == api.Released, "The owned click fixture releases all its preview registrations");
+            }
+        }
         static void Pump(int milliseconds)
         {
             var clock = Stopwatch.StartNew();
@@ -668,7 +1223,13 @@ namespace TaskbarSelect
                     "Union drawing surface passes hit testing through at the originating icon");
                 var motion = (ShelfPreviewMotion)Field(chooser, "motion");
                 if (enabled) {
-                    chooser.BeginDismiss(delegate { completed++; }); Pump(22);
+                    chooser.BeginDismiss(delegate { completed++; });
+                    // Step the native publisher through an intermediate frame.
+                    // A 22 ms message pump does not guarantee a WinForms timer tick.
+                    var clock = (Stopwatch)Field(chooser, "animationClock");
+                    motion.Reset(1);
+                    motion.Begin(false, clock.ElapsedMilliseconds - 22, true);
+                    Invoke(chooser, "AdvanceAnimation");
                     double closing = (double)Field(chooser, "visibility");
                     assert(chooser.IsDismissing && chooser.AnimationRunning && closing > 0 && closing < 1 && api.LastOpacity < 255,
                         "Native dismissal updates live-thumbnail opacity while retaining registrations");
@@ -718,6 +1279,62 @@ namespace TaskbarSelect
                 assert(activations == 0 && GetActiveWindow() == active && !chooser.TopMost,
                     "Reveal, reversal, press, dismiss and disposal cause no activation or managed TopMost changes");
             }
+        }
+        static void RunNativeThumbnailFallback(List<ShelfWindow> windows, Display display, Func<ShelfWindow, bool> validate, IntPtr active,
+            Action<bool, string> assert)
+        {
+            var api = new FakeApi { SourceSize = new Size(320, 240) };
+            var selected = new List<IntPtr>();
+            bool firstValid = true;
+            IntPtr firstWindow = windows[0].Handle;
+            using (var chooser = new ShelfPreviewChooser(windows.GetRange(0, 2), display, 96, display.Y + display.Height - 100, null,
+                window => (window.Handle != firstWindow || firstValid) && validate(window), window => selected.Add(window.Handle), api, true)) {
+                chooser.Show(); Native.ShowWindowAsync(chooser.Handle, 8); Application.DoEvents();
+                SetHitTestFrame(chooser, 1);
+                var layout = chooser.LayoutInfo;
+                var point = Center(layout.Tile(0));
+                var siblingThumbnail = new IntPtr(api.Registered);
+                var firstChild = chooser.AccessibilityObject.GetChild(0);
+                assert(api.Live.Count == 2 && chooser.PreviewBounds(0) != layout.Image(0), "Both owned cards begin with live thumbnails");
+
+                int queried = api.Queried, released = api.Released;
+                api.OnQuery = delegate { if (api.Queried == queried + 1) throw new InvalidOperationException("Test thumbnail query failure"); };
+                chooser.RefreshPreviews();
+                api.OnQuery = null;
+                assert(chooser.PreviewBounds(0) == layout.Image(0) && api.Live.SetEquals(new[] { siblingThumbnail }) && api.Released == released + 1,
+                    "A query exception leaves the first card painted as a fallback and releases only its thumbnail");
+                assert(NativeHit(chooser, chooser.PointToScreen(point)) == new IntPtr(1), "The fallback card still claims native hit testing");
+                Click(chooser, point);
+                assert(selected.Count == 1 && selected[0] == firstWindow && GetActiveWindow() == active,
+                    "The first native click on the fallback card selects the intended window without taking focus");
+                assert(firstChild != null && firstChild.State != AccessibleStates.Unavailable &&
+                    Object.ReferenceEquals(firstChild, chooser.AccessibilityObject.GetChild(0)), "Thumbnail failure keeps the existing accessibility child available");
+                if (firstChild != null) firstChild.DoDefaultAction();
+                assert(selected.Count == 2 && selected[1] == firstWindow, "The fallback card remains selectable through accessibility");
+
+                chooser.RefreshPreviews();
+                assert(api.Live.Count == 2 && api.Live.Contains(siblingThumbnail) && chooser.PreviewBounds(0) != layout.Image(0),
+                    "The first card recovers its live thumbnail on a later refresh without replacing its neighbor");
+                int updated = api.Updated;
+                api.OnUpdate = delegate { if (api.Updated == updated + 1) throw new InvalidOperationException("Test thumbnail presentation failure"); };
+                SetHitTestFrame(chooser, 0.5);
+                api.OnUpdate = null;
+                assert(chooser.PreviewBounds(0) == layout.Image(0) && api.Live.SetEquals(new[] { siblingThumbnail }),
+                    "A presentation exception during motion also falls back on just the affected card");
+                Click(chooser, point);
+                assert(selected.Count == 3 && selected[2] == firstWindow, "The presentation fallback still selects the intended window");
+
+                firstValid = false;
+                Click(chooser, point);
+                assert(selected.Count == 3 && firstChild != null && firstChild.State == AccessibleStates.Unavailable && chooser.ActionLabel(0) == String.Empty,
+                    "A fallback click revalidates the window and marks an invalid source unavailable");
+                firstValid = true;
+                chooser.RefreshPreviews();
+                Click(chooser, point);
+                if (firstChild != null) firstChild.DoDefaultAction();
+                assert(selected.Count == 3 && api.Live.SetEquals(new[] { siblingThumbnail }), "An invalid entry cannot regain selection through the same stale card");
+            }
+            assert(api.Live.Count == 0, "Disposing the fallback chooser releases its remaining thumbnail");
         }
         // Opt-in only: this creates and briefly shows its own neutral windows. Never run from Run().
         internal static void RunNative(Action<bool, string> assert)
@@ -806,6 +1423,7 @@ namespace TaskbarSelect
                     "Returning to page zero cannot resurrect or activate a stale page-zero accessibility object");
                 chooser.Hide();
                 RunNativeMotion(windows, display, validate, active, assert);
+                RunNativeThumbnailFallback(windows, display, validate, active, assert);
                 chooser.Show(); Application.DoEvents();
                 fixtures[0].WindowState = FormWindowState.Minimized; Application.DoEvents(); chooser.RefreshPreviews();
                 assert(IsIconic(fixtures[0].Handle), "A minimized source stays minimized while DWM tries its last frame");

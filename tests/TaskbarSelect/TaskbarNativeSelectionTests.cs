@@ -16,6 +16,7 @@ namespace TaskbarSelect
             Metadata(check);
             Readability(check);
             Timing(check);
+            RunForegroundOrdering(check);
             NativeSelectionProof(check);
         }
 
@@ -122,6 +123,47 @@ namespace TaskbarSelect
             check(!TaskbarNativeSelection.IsFreshGesture(100, unchecked(100U + 0x80000000U)) &&
                 !TaskbarNativeSelection.IsFreshGesture(100, 99) && TaskbarNativeSelection.IsFreshGesture(100, 1100),
                 "Signed wrap-safe gesture timing rejects ambiguous half-range and negative deltas with an inclusive one-second bound");
+        }
+
+        internal static void RunForegroundOrdering(Action<bool, string> check)
+        {
+            const uint mouseDown = 2000;
+            const uint deliveredAt = 2050;
+            var candidate = new TaskbarMover.Click {
+                NativeGesture = true, NativeDownTime = mouseDown, Taskbar = new IntPtr(10),
+                Verification = new TaskbarTargets.Probe()
+            };
+            foreach (var proof in new[] { candidate.Verification,
+                new TaskbarTargets.Probe { Complete = true, Result = new TaskbarTargets.Target() },
+                new TaskbarTargets.Probe { Complete = true, Result = new TaskbarTargets.Target { NeedsNativeSelection = true } } }) {
+                candidate.Verification = proof;
+                check(!TaskbarNativeSelection.ObserveForegroundForClick(candidate, mouseDown - 1, deliveredAt),
+                    "A delayed pre-click foreground event cannot cancel the new taskbar click during or after verification");
+                check(TaskbarNativeSelection.ObserveForegroundForClick(candidate, mouseDown, deliveredAt) &&
+                    TaskbarNativeSelection.ObserveForegroundForClick(candidate, mouseDown + 40, deliveredAt),
+                    "The selection from Explorer can arrive in the same clock tick as the click or while verification is pending");
+            }
+            candidate.Verification = new TaskbarTargets.Probe { Complete = true, Result = new TaskbarTargets.Target() };
+            check(TaskbarNativeSelection.ObserveForegroundForClick(candidate, mouseDown + 1100, mouseDown + 1120),
+                "Ordinary taskbar selection retains its longer activation wait");
+            candidate.Verification.Result.NeedsNativeSelection = true;
+            check(!TaskbarNativeSelection.ObserveForegroundForClick(candidate, mouseDown + 1100, mouseDown + 1120),
+                "Protected taskbar selection still requires its short native gesture");
+            candidate.Verification = new TaskbarTargets.Probe();
+            candidate.NativeDownTime = UInt32.MaxValue - 15;
+            check(!TaskbarNativeSelection.ObserveForegroundForClick(candidate, UInt32.MaxValue - 16, 25) &&
+                TaskbarNativeSelection.ObserveForegroundForClick(candidate, 10, 25),
+                "Foreground ordering distinguishes preceding and following native events across tick rollover");
+            check(!TaskbarNativeSelection.ObserveForegroundForClick(candidate,
+                unchecked(candidate.NativeDownTime + 0x80000000U), 25),
+                "A native timestamp at the ambiguous half range cannot supersede a click");
+            candidate.NativeGesture = false;
+            check(TaskbarNativeSelection.ObserveForegroundForClick(candidate, UInt32.MaxValue - 16, 25),
+                "Synthetic fixture clicks retain their existing foreground observation path");
+            candidate.NativeGesture = true;
+            candidate.PreviewOnly = true;
+            check(TaskbarNativeSelection.ObserveForegroundForClick(candidate, UInt32.MaxValue - 16, 25),
+                "Thumbnail selection retains its own native confirmation policy");
         }
 
         sealed class Fixture

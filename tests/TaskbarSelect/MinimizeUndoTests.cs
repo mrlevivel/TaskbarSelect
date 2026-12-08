@@ -29,6 +29,7 @@ namespace TaskbarSelect
             internal bool Accept = true, Apply = true, Topology = true, MonitorChanged, WrongBounds, KeepIconic, WrongMaximized;
             internal bool UnknownIdentity, UnknownPlacement, UnknownWindowMonitor;
             internal int PositionCalls;
+            internal Action<State, Native.Rect> ApplyPosition;
             internal Fixture()
             {
                 Monitor = new Native.MonitorInfo { Size = Marshal.SizeOf(typeof(Native.MonitorInfo)), Device = "DISPLAY1",
@@ -71,7 +72,9 @@ namespace TaskbarSelect
             internal bool Undo(Action<WindowHistory.Entry> before = null)
             {
                 return History.Undo(delegate(IntPtr window, IntPtr after, int x, int y, int width, int height, uint flags) {
-                    PositionCalls++; return Accept;
+                    PositionCalls++;
+                    if (Accept && ApplyPosition != null) ApplyPosition(Windows[window], Rect(x, y, x + width, y + height));
+                    return Accept;
                 }, delegate(IntPtr window, ref WindowHistory.Placement placement) {
                     Restores.Add(window); Requests.Add(placement);
                     if (!Accept) return false;
@@ -88,7 +91,29 @@ namespace TaskbarSelect
         static Native.Rect Rect(int left, int top, int right, int bottom)
         { return new Native.Rect { Left = left, Top = top, Right = right, Bottom = bottom }; }
         internal static void Run(Action<bool, string> check)
-        { Chronology(check); RestoreStates(check); StaleBarriers(check); UnknownReads(check); FailureRetention(check); CaptureOwnership(check); PendingPublication(check); Limit(check); }
+        { Chronology(check); RestoreStates(check); StaleBarriers(check); UnknownReads(check); FailureRetention(check); RunArrangedMoveUndo(check); CaptureOwnership(check); PendingPublication(check); Limit(check); }
+
+        internal static void RunArrangedMoveUndo(Action<bool, string> check)
+        {
+            var f = new Fixture();
+            var older = f.Add(1, WindowHistory.EntryKind.Move);
+            var entry = f.Add(42, WindowHistory.EntryKind.Move, snapped: true);
+            var moved = f.Windows[entry.Window];
+            moved.Bounds = Rect(2020, 80, 2850, 1000);
+            moved.Monitor.Device = "DISPLAY2";
+            f.History.Remember(older);
+            f.History.Remember(entry);
+            check(!f.Undo() && f.History.Available && f.PositionCalls == 1 && f.Restores.Count == 0,
+                "Arranged move Undo does not consume the entry when Windows accepts the restore without moving the window");
+            f.ApplyPosition = delegate(State state, Native.Rect requested) { state.Bounds = requested; };
+            check(!f.Undo() && f.PositionCalls == 2 && f.Restores.Count == 0,
+                "Arranged move Undo retains the entry when the saved bounds are reported on the wrong display");
+            f.ApplyPosition = delegate(State state, Native.Rect requested) { state.Bounds = requested; state.Monitor = f.Monitor; };
+            check(f.Undo() && f.PositionCalls == 3 && AreaPolicy.Equal(moved.Bounds, entry.ArrangedBounds.Value) && f.Restores.Count == 0,
+                "A confirmed retry restores the same arranged window exactly once");
+            check(f.Undo() && f.Restores.SequenceEqual(new[] { older.Window }) && !f.History.Available,
+                "Only the following explicit Undo reaches the older move");
+        }
 
         static void Chronology(Action<bool, string> check)
         {

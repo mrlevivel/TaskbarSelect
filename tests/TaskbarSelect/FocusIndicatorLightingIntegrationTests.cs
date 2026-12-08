@@ -58,6 +58,9 @@ namespace TaskbarSelect
                 "Large signed clock ranges are reduced as integer elapsed time before floating-point phase conversion");
             flow.Hide(); flow.Show(Int64.MaxValue - 2000); flow.Value(Int64.MaxValue - 2000, true);
             check(flow.Value(Int64.MaxValue - 500, true) == .25, "Near-maximum clocks retain exact short energy intervals");
+            flow.Hide(); flow.Show(3000, .375);
+            check(flow.Value(3000, true) == .375 && flow.Value(4500, true) == .625,
+                "A handed-off frame continues from the preview's energy position");
             check(FocusIndicatorSurface.FlowInterval(new Size(640, 480), 1) == 33 &&
                 FocusIndicatorSurface.FlowInterval(new Size(1920, 1080), 1) == 50 &&
                 FocusIndicatorSurface.FlowInterval(new Size(3840, 2160), 1) == 67 &&

@@ -10,6 +10,10 @@ namespace TaskbarSelect
             Lifecycle(check);
             Preference(check);
             ClockBounds(check);
+            var handedOff = new FocusIndicatorMotion(delegate { return true; });
+            handedOff.Show(1000, reveal: false);
+            check(handedOff.Visible && !handedOff.Active && handedOff.Value(1000) == 1 && handedOff.Strength == 0,
+                "A frame inherited from a visible peek starts complete without replaying its reveal");
         }
 
         static bool Near(double value, double expected) { return Math.Abs(value - expected) < 0.000000001; }

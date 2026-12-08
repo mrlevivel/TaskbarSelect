@@ -37,6 +37,7 @@ namespace TaskbarSelect
             internal readonly Dictionary<IntPtr, int> Reads = new Dictionary<IntPtr, int>();
             internal IntPtr Foreground = new IntPtr(42);
             internal bool Desktop = true, PointerDown, Ignore, FailFirst, DesktopReadFails;
+            internal int DesktopReads;
             internal long Clock = 1000;
             internal Action<IntPtr, int> DuringRead;
             internal Action<Events> DuringWatch;
@@ -47,7 +48,11 @@ namespace TaskbarSelect
             {
                 Targets.Add(new IntPtr(42), Target(42)); Targets.Add(new IntPtr(43), Target(43));
                 var api = new FocusIndicatorApi {
-                    Foreground = delegate { return Foreground; }, DesktopAllowed = delegate { if (DesktopReadFails) throw new InvalidOperationException("Inert desktop read failed."); return Desktop; },
+                    Foreground = delegate { return Foreground; }, DesktopAllowed = delegate {
+                        DesktopReads++;
+                        if (DesktopReadFails) throw new InvalidOperationException("Inert desktop read failed.");
+                        return Desktop;
+                    },
                     Dark = delegate { return true; }, Now = delegate { return Clock; }, PointerButtonDown = delegate { return PointerDown; },
                     Read = delegate(IntPtr window) {
                         int count; Reads.TryGetValue(window, out count); Reads[window] = ++count;
@@ -77,7 +82,48 @@ namespace TaskbarSelect
                 Frame = new Rectangle(100 + window, 100, 800, 600), Monitors = new[] { new Rectangle(0, 0, 1920, 1080) }, Dpi = 96, Corner = 8 };
         }
         internal static void Run(Action<bool, string> check)
-        { Lifecycle(check); AccentAndCornerCoordination(check); ReservedFocusObservation(check); Eligibility(check); IdentityAndEpoch(check); Moving(check); Races(check); }
+        { RunIdleChecks(check); Lifecycle(check); AccentAndCornerCoordination(check); ReservedFocusObservation(check); Eligibility(check); IdentityAndEpoch(check); Moving(check); Races(check); }
+        internal static void RunIdleChecks(Action<bool, string> check)
+        {
+            var fixture = new Fixture();
+            using (fixture.Indicator) {
+                fixture.DesktopReadFails = true;
+                fixture.Indicator.Update(null, false);
+                fixture.Update();
+                check(fixture.DesktopReads == 0 && fixture.Reads.Count == 0 && fixture.Indicator.Error == null,
+                    "Idle pin updates with null or empty observations never probe the desktop or construct a pin surface.");
+
+                fixture.DesktopReadFails = false;
+                var pin = fixture.Pin();
+                fixture.Update(pin);
+                check(fixture.DesktopReads > 0 && fixture.Indicator.Handles.Length == 1,
+                    "The first confirmed pin resumes desktop validation and displays its indicator.");
+
+                fixture.Update();
+                check(fixture.Indicator.TrackedCount == 0 && fixture.Surfaces[0].Disposals == 1 && fixture.Observers[0].Disposals == 1,
+                    "Clearing the last pin still retires its surface and lifetime observer.");
+                int retiredReads = fixture.DesktopReads;
+                fixture.Update();
+                check(fixture.DesktopReads == retiredReads, "Later empty updates skip desktop checks after retirement.");
+                fixture.Update(pin);
+                check(fixture.Indicator.Handles.Length == 0, "Idle updates preserve the retired pin epoch.");
+            }
+
+            var overflow = new Fixture();
+            using (overflow.Indicator) {
+                for (int window = 100; window < 357; window++) {
+                    overflow.Targets[new IntPtr(window)] = Target(window);
+                    overflow.Update(overflow.Pin(window));
+                    overflow.Update();
+                }
+                overflow.Update();
+                check(overflow.Indicator.TrackedCount == 0 && overflow.Indicator.Error == "Pinned-window indicator observation must be restarted.",
+                    "The idle path preserves the retirement overflow diagnostic.");
+                overflow.Update(overflow.Pin(42, 2));
+                check(overflow.Indicator.Handles.Length == 0 && overflow.Indicator.Error != null,
+                    "Retirement overflow still blocks new visual observations.");
+            }
+        }
         static void Lifecycle(Action<bool, string> check)
         {
             var f = new Fixture(); var a = f.Pin(); var b = f.Pin(43, 2); f.Foreground = new IntPtr(99); f.Update(a, b);

@@ -335,6 +335,100 @@ namespace TaskbarSelect
             HoverPreemption(assert);
             ActiveChecksNotPreempted(assert, false);
             ActiveChecksNotPreempted(assert, true);
+            RunSupersededVerification(assert);
+        }
+
+        internal static void RunSupersededVerification(Action<bool, string> assert)
+        {
+            Drain(assert);
+            using (var oldEntered = new ManualResetEvent(false))
+            using (var releaseOld = new ManualResetEvent(false))
+            using (var newEntered = new ManualResetEvent(false))
+            using (var releaseNew = new ManualResetEvent(false)) {
+                var cached = Target(1); var obsolete = Target(2); var fresh = Target(3);
+                var targets = new TaskbarTargets(delegate(IntPtr taskbar, TaskbarMover.Point point) {
+                    if (taskbar == obsolete.Taskbar) { oldEntered.Set(); releaseOld.WaitOne(); return obsolete; }
+                    if (taskbar == fresh.Taskbar) { newEntered.Set(); releaseNew.WaitOne(); return fresh; }
+                    return cached;
+                });
+                using (var mover = new TaskbarMover(targets,
+                    delegate { throw new InvalidOperationException("No input replay in verification cancellation tests"); },
+                    delegate { return IntPtr.Zero; }, false)) {
+                    try {
+                        var prior = Verify(targets, cached.Taskbar, new TaskbarMover.Point());
+                        assert(Wait(delegate { return prior.Complete; }, 700) && prior.Result == cached, "Superseded verification fixture has a settled cache");
+                        Drain(assert);
+                        var abandoned = Verify(targets, obsolete.Taskbar, new TaskbarMover.Point());
+                        assert(oldEntered.WaitOne(700), "The previous gesture really started a blocked icon reader");
+                        typeof(TaskbarMover).GetField("click", fields).SetValue(mover, new TaskbarMover.Click { Verification = abandoned });
+                        mover.CancelPending();
+                        Miss(abandoned, assert, "Cancelling the previous gesture retires its verification before the provider returns");
+                        assert(abandoned.Diagnostics.Outcome == TaskbarTargets.DiagnosticOutcome.GestureSuperseded &&
+                            Cached(targets).Length == 1 && Cached(targets)[0] == cached,
+                            "Supersession preserves completed cache evidence and records a separate outcome");
+                        var next = Verify(targets, fresh.Taskbar, new TaskbarMover.Point());
+                        assert(newEntered.WaitOne(700) && !releaseOld.WaitOne(0) && TaskbarTargets.ActiveReaders == 2,
+                            "The next click can use the second reader while the abandoned provider still runs");
+                        releaseNew.Set();
+                        assert(Wait(delegate { return next.Complete; }, 700) && next.Result == fresh,
+                            "The newer click receives its proof without waiting for the abandoned provider");
+                        releaseOld.Set(); Drain(assert);
+                        Miss(abandoned, assert, "The late abandoned result cannot resurrect the old verification");
+                        assert(Cached(targets).Length == 2 && Cached(targets)[0] == fresh && Cached(targets)[1] == cached,
+                            "Late old evidence cannot evict the newer result or unrelated cached button");
+                    } finally { releaseOld.Set(); releaseNew.Set(); Drain(assert); }
+                }
+            }
+            using (var oldEntered = new ManualResetEvent(false))
+            using (var reenter = new ManualResetEvent(false))
+            using (var releaseOld = new ManualResetEvent(false))
+            using (var newEntered = new ManualResetEvent(false))
+            using (var releaseNew = new ManualResetEvent(false)) {
+                var original = Target(1); var removed = Target(2); var fresh = Target(3);
+                int removedReads = 0;
+                TaskbarTargets targets = null;
+                TaskbarTargets.Probe oldProbe = null;
+                targets = new TaskbarTargets(delegate(IntPtr taskbar, TaskbarMover.Point point) {
+                    if (taskbar == original.Taskbar) {
+                        oldEntered.Set(); reenter.WaitOne();
+                        targets.CancelVerification(oldProbe);
+                        targets.CancelVerification(oldProbe);
+                        releaseOld.WaitOne();
+                        return original;
+                    }
+                    if (taskbar == fresh.Taskbar) { newEntered.Set(); releaseNew.WaitOne(); }
+                    if (taskbar == removed.Taskbar) Interlocked.Increment(ref removedReads);
+                    return taskbar == fresh.Taskbar ? fresh : removed;
+                });
+                try {
+                    oldProbe = Verify(targets, original.Taskbar, new TaskbarMover.Point());
+                    assert(oldEntered.WaitOne(700), "Reentrant cancellation fixture starts its real provider");
+                    var queued = Verify(targets, removed.Taskbar, new TaskbarMover.Point());
+                    var next = Verify(targets, fresh.Taskbar, new TaskbarMover.Point());
+                    targets.CancelVerification(queued);
+                    Miss(queued, assert, "The exact abandoned queued verification is removed without touching adjacent requests");
+                    reenter.Set();
+                    assert(newEntered.WaitOne(700) && TaskbarTargets.ActiveReaders == 2 && removedReads == 0,
+                        "A provider can cancel its own publication reentrantly while the surviving newer request starts");
+                    targets.CancelVerification(next);
+                    var expired = Verify(targets, removed.Taskbar, new TaskbarMover.Point());
+                    assert(!expired.Complete && ActiveProbe(targets) == null &&
+                        TaskbarTargets.ActiveReaders == 2 && removedReads == 0,
+                        "Two superseded readers keep both leases while the latest click waits");
+                    assert(Wait(delegate { return expired.Complete; }, 750) && expired.Result == null &&
+                        expired.Diagnostics.Outcome == TaskbarTargets.DiagnosticOutcome.QueueTimeout && removedReads == 0,
+                        "The waiting click expires at its original queue deadline if neither lease returns");
+                    var recovered = Verify(targets, removed.Taskbar, new TaskbarMover.Point());
+                    assert(!recovered.Complete && ActiveProbe(targets) == null && TaskbarTargets.ActiveReaders == 2,
+                        "Another click can still wait for one of the superseded readers");
+                    releaseOld.Set();
+                    assert(Wait(delegate { return recovered.Complete; }, 700) && recovered.Result == removed && removedReads == 1 && !releaseNew.WaitOne(0),
+                        "The already-queued click receives fresh evidence when one lease returns within its budget");
+                    releaseNew.Set(); Drain(assert);
+                    Miss(oldProbe, assert, "Repeat and reentrant cancellation stay final when the provider returns");
+                    Miss(next, assert, "The second late result cannot replace the fresh verification");
+                } finally { reenter.Set(); releaseOld.Set(); releaseNew.Set(); targets.Dispose(); Drain(assert); }
+            }
         }
         static TaskbarTargets.Probe ActiveProbe(TaskbarTargets targets)
         {

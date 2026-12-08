@@ -1,6 +1,6 @@
 #define AppName "Taskbar Select"
-#define AppVersion "1.0.0-beta.21"
-#define AppFileVersion "1.0.0.21"
+#define AppVersion "1.0.0-beta.22"
+#define AppFileVersion "1.0.0.22"
 #define AppPublisher "Taskbar Select contributors"
 #define AppExeName "TaskbarSelect.exe"
 #define RepoRoot AddBackslash(SourcePath) + ".."
@@ -35,6 +35,7 @@ RestartApplications=no
 
 [Files]
 Source: "artifacts\{#AppExeName}"; DestDir: "{app}"; Flags: ignoreversion
+Source: "artifacts\MultiAppPopupCache.dll"; DestDir: "{app}"; Flags: ignoreversion
 Source: "artifacts\{#AppExeName}"; DestName: "TaskbarSelect.Lifecycle.exe"; Flags: dontcopy
 Source: "docs\package\README.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "RELEASE_NOTES.md"; DestDir: "{app}"; Flags: ignoreversion

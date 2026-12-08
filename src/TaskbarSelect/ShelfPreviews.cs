@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
 using System.Drawing.Imaging;
+using System.Globalization;
 using System.Runtime.InteropServices;
 using System.Windows.Forms;
 
@@ -25,6 +26,28 @@ namespace TaskbarSelect
         }
     }
 
+    internal sealed class ShelfLocationHover
+    {
+        IntPtr previousForeground;
+        int blockedSlot = -1;
+
+        internal void Reset(IntPtr foreground)
+        { previousForeground = foreground; blockedSlot = -1; }
+
+        internal void Suppress(int slot) { blockedSlot = slot; }
+
+        internal bool Update(int slot, IntPtr foreground, bool inputHeld)
+        {
+            bool foregroundStable = previousForeground == foreground;
+            previousForeground = foreground;
+            if (inputHeld) Suppress(slot);
+            else if (blockedSlot != slot) blockedSlot = -1;
+            // The renderer will recheck the new z-order next poll. A focus
+            // change alone should not require the user to point again.
+            return slot >= 0 && !inputHeld && foregroundStable && slot != blockedSlot;
+        }
+    }
+
     // Preview selection always focuses/restores a local window; only a remote
     // window is moved. Resolve each entry independently, including mixed groups.
     internal static class ShelfPreviewAction
@@ -40,6 +63,10 @@ namespace TaskbarSelect
             } catch (Exception) { return String.Empty; }
         }
         internal static string ReadSourceDevice(ShelfWindow window)
+        { return ReadSourceDevice(window, 2); }
+        internal static string ReadLocationSourceDevice(ShelfWindow window)
+        { return ReadSourceDevice(window, 0); }
+        static string ReadSourceDevice(ShelfWindow window, uint monitorFallback)
         {
             uint before, after;
             if (window == null || window.Handle == IntPtr.Zero || window.Process == 0 ||
@@ -47,7 +74,7 @@ namespace TaskbarSelect
             var monitor = new Native.MonitorInfo { Size = Marshal.SizeOf(typeof(Native.MonitorInfo)) };
             // MonitorFromWindow uses the pre-minimize rectangle for iconic windows.
             // Do not exclude hidden tracked minimizes merely to obtain a label.
-            if (!Native.GetMonitorInfo(Native.MonitorFromWindow(window.Handle, 2), ref monitor) ||
+            if (!Native.GetMonitorInfo(Native.MonitorFromWindow(window.Handle, monitorFallback), ref monitor) ||
                 Native.GetWindowThreadProcessId(window.Handle, out after) == 0 || after != before) return String.Empty;
             return monitor.Device;
         }
@@ -63,6 +90,31 @@ namespace TaskbarSelect
             int split = bounds.Height / 2;
             title = new Rectangle(bounds.X, bounds.Y, bounds.Width, split);
             action = new Rectangle(bounds.X, bounds.Y + split, bounds.Width, bounds.Height - split);
+        }
+        internal static Rectangle LocatorCaptionRow(Rectangle bounds, int row)
+        {
+            int top = bounds.Y + bounds.Height * row / 3;
+            int bottom = bounds.Y + bounds.Height * (row + 1) / 3;
+            return Rectangle.FromLTRB(bounds.Left, top, bounds.Right, bottom);
+        }
+
+        internal static string LocationLabel(ShelfWindow window, string device)
+        {
+            Native.MonitorInfo monitor;
+            if (window == null || String.IsNullOrWhiteSpace(device) || !Native.TryMonitor(device, out monitor)) return String.Empty;
+            bool minimized = FocusIndicatorNative.IsIconic(window.Handle);
+            if (!String.Equals(device, ReadLocationSourceDevice(window), StringComparison.OrdinalIgnoreCase) ||
+                minimized != FocusIndicatorNative.IsIconic(window.Handle)) return String.Empty;
+            return FormatLocationLabel(new Display {
+                Device = monitor.Device, Width = monitor.Monitor.Right - monitor.Monitor.Left,
+                Height = monitor.Monitor.Bottom - monitor.Monitor.Top
+            }, minimized);
+        }
+        internal static string FormatLocationLabel(Display monitor, bool minimized)
+        {
+            int number = MonitorShortcutPolicy.DisplayNumber(monitor);
+            if (number == 0) return String.Empty;
+            return "Monitor " + number.ToString(CultureInfo.InvariantCulture) + (minimized ? " \u00B7 Minimized" : "");
         }
     }
 
@@ -88,18 +140,23 @@ namespace TaskbarSelect
             title.Y = preview.Bottom + Padding / 2;
             return title;
         }
-        internal static ShelfPreviewLayout Create(Display display, int dpi, int bottom, int count)
+        internal static ShelfPreviewLayout Create(Display display, int dpi, int bottom, int count, bool locateSourceWindow = false)
         {
             var layout = new ShelfPreviewLayout();
+            int available = Math.Max(1, Math.Min(display.Height, bottom - display.Y));
             layout.Padding = WindowShelfPolicy.Scale(8, dpi);
-            layout.TitleHeight = WindowShelfPolicy.Scale(30, dpi);
+            if (locateSourceWindow)
+                layout.Padding = Math.Min(layout.Padding, Math.Max(2, available / 20));
+            layout.TitleHeight = WindowShelfPolicy.Scale(locateSourceWindow ? 45 : 30, dpi);
             int desiredWidth = WindowShelfPolicy.Scale(232, dpi);
             layout.Capacity = Math.Max(1, Math.Min(Math.Min(4, Math.Max(1, count)),
                 (display.Width - layout.Padding) / (desiredWidth + layout.Padding)));
             layout.Pages = Math.Max(1, (count + layout.Capacity - 1) / layout.Capacity);
             layout.TileWidth = Math.Min(desiredWidth, (display.Width - layout.Padding) / layout.Capacity - layout.Padding);
             int footer = layout.Pages > 1 ? WindowShelfPolicy.Scale(32, dpi) : 0;
-            int available = Math.Max(1, Math.Min(display.Height, bottom - display.Y));
+            // Give the three text rows and the thumbnail room on short displays.
+            if (locateSourceWindow && footer > 0)
+                footer = Math.Min(footer, Math.Max(16, available / 5));
             layout.TileHeight = Math.Min(WindowShelfPolicy.Scale(140, dpi) + layout.TitleHeight + layout.Padding * 2,
                 available - layout.Padding * 2 - footer);
             // Supported shelf displays leave room for at least a small preview and title.
@@ -134,6 +191,13 @@ namespace TaskbarSelect
         [DllImport("dwmapi.dll")] static extern int DwmSetWindowAttribute(IntPtr window, int attribute, ref int value, int size);
         internal static Margins Frame(bool ghost)
         { return ghost ? new Margins { Left = -1, Right = -1, Top = -1, Bottom = -1 } : new Margins(); }
+        internal static void DisableNativeTransitions(IntPtr ownedWindow)
+        {
+            int disabled = 1;
+            try { DwmSetWindowAttribute(ownedWindow, 3, ref disabled, sizeof(int)); }
+            catch (DllNotFoundException) { }
+            catch (EntryPointNotFoundException) { }
+        }
         internal static bool Configure(IntPtr window, bool requested)
         {
             try {
@@ -244,10 +308,13 @@ namespace TaskbarSelect
         readonly ShelfWindow source;
         readonly IntPtr destination;
         IntPtr thumbnail;
+        Rectangle publishedBounds;
+        byte publishedOpacity;
         bool disposed;
         internal bool Available { get; private set; }
         internal bool Invalid { get; private set; }
         internal Rectangle Destination { get; private set; }
+        internal Size SourceSize { get; private set; }
         internal ShelfThumbnail(IShelfThumbnailApi api, IntPtr destination, ShelfWindow source, Func<ShelfWindow, bool> validate)
         { this.api = api; this.destination = destination; this.source = source; this.validate = validate; }
         bool Valid()
@@ -256,6 +323,16 @@ namespace TaskbarSelect
             if (validate(source)) return true;
             Invalid = true; return false;
         }
+        bool Publish(Rectangle bounds, byte opacity)
+        {
+            // DWM continues to update the source pixels with the last applied
+            // properties for as long as we own the same registration.
+            if (Available && publishedBounds == bounds && publishedOpacity == opacity) return true;
+            try { if (api.Update(thumbnail, bounds, opacity) != 0) return false; }
+            catch (Exception) { return false; }
+            publishedBounds = bounds; publishedOpacity = opacity;
+            return Valid();
+        }
         internal void Refresh(Rectangle bounds)
         { Refresh(bounds, delegate(Rectangle fit) { return fit; }, 255); }
         internal void Refresh(Rectangle bounds, Func<Rectangle, Rectangle> transform, byte opacity)
@@ -263,25 +340,35 @@ namespace TaskbarSelect
             bool keep = false;
             try {
                 if (!Valid() || destination == IntPtr.Zero || bounds.Width < 1 || bounds.Height < 1) return;
-                if (thumbnail == IntPtr.Zero && (api.Register(destination, source.Handle, out thumbnail) != 0 || thumbnail == IntPtr.Zero)) return;
+                // A DWM failure uses this card's fallback and preserves its window binding.
+                if (thumbnail == IntPtr.Zero) {
+                    try { if (api.Register(destination, source.Handle, out thumbnail) != 0 || thumbnail == IntPtr.Zero) return; }
+                    catch (Exception) { return; }
+                    if (!Valid()) return;
+                }
                 Size size;
-                if (!Valid() || api.Query(thumbnail, out size) != 0) return;
+                try { if (api.Query(thumbnail, out size) != 0) return; }
+                catch (Exception) { return; }
                 var fit = ShelfPreviewLayout.AspectFit(size, bounds);
-                if (fit.IsEmpty || !Valid() || api.Update(thumbnail, transform(fit), opacity) != 0 || !Valid()) return;
-                Destination = fit; Available = true; keep = true;
+                if (fit.IsEmpty) return;
+                var visual = transform(fit);
+                if (!Valid() || !Publish(visual, opacity)) return;
+                Destination = fit; SourceSize = size; Available = true; keep = true;
             } finally { if (!keep) Release(); }
         }
         internal bool Present(Rectangle bounds, byte opacity)
         {
             if (!Available) return true;
             bool keep = false;
-            try { keep = Valid() && api.Update(thumbnail, bounds, opacity) == 0 && Valid(); return keep; }
+            try { keep = Valid() && Publish(bounds, opacity); return keep; }
             finally { if (!keep) Release(); }
         }
         void Release()
         {
-            IntPtr owned = thumbnail; thumbnail = IntPtr.Zero; Available = false; Destination = Rectangle.Empty;
-            if (owned != IntPtr.Zero) api.Unregister(owned);
+            IntPtr owned = thumbnail; thumbnail = IntPtr.Zero; Available = false; Destination = Rectangle.Empty; SourceSize = Size.Empty;
+            if (owned == IntPtr.Zero) return;
+            try { api.Unregister(owned); }
+            catch (Exception) { }
         }
         public void Dispose() { if (disposed) return; disposed = true; Release(); }
     }
@@ -312,9 +399,17 @@ namespace TaskbarSelect
         readonly ShelfPeek peek;
         readonly ShelfPeekDwell peekDwell = new ShelfPeekDwell();
         readonly Timer peekTimer = new Timer { Interval = 40 };
+        readonly ShelfLocationOutline locationOutline;
+        readonly Timer locationTimer;
+        readonly List<string> locationLabels = new List<string>();
+        readonly ShelfLocationHover locationHover = new ShelfLocationHover();
+        static readonly Color LocationAccent = Color.FromArgb(154, 220, 196);
         IntPtr peekForeground;
         readonly int dpi;
         int page, accessibilityGeneration, hovered = -1, pressed = -1;
+        MouseButtons pressedButton;
+        int locationPreviewSlot = -1;
+        bool locationPeekAttempted;
         Point origin;
         Size dragThreshold;
         bool dragged, releasing, ghost, paintFailed, clientAnimation, motionFailed;
@@ -330,7 +425,26 @@ namespace TaskbarSelect
         internal int PreviewCount { get { return thumbnails.Count; } }
         internal bool PeekOnSourceMonitor { get; set; }
         internal IntPtr PeekAnchor { get; set; }
+        Settings peekFrameSettings;
+        internal void SetPeekFrameSettings(Settings settings)
+        {
+            if (Object.ReferenceEquals(peekFrameSettings, settings)) return;
+            peekFrameSettings = settings;
+            if (peek.IsVisible) peek.UpdatePreviewFrame(settings, PeekAnchor != IntPtr.Zero ? PeekAnchor : Handle);
+            if (locationOutline != null && !LocationOutlineEnabled) locationOutline.Hide();
+        }
+        bool LocationOutlineEnabled
+        { get { return peekFrameSettings == null || FocusAppearance.FrameStyle(peekFrameSettings.FocusIndicatorStyle) != FocusIndicatorMode.Off; } }
+        internal Action<ShelfWindow> FocusInPlace { get; set; }
         internal bool PeekVisible { get { return peek.IsVisible; } }
+        internal bool BeginFocusHandoff(ShelfWindow window, IntPtr foreground, long now)
+        { return foreground == peekForeground && peek.BeginFocusHandoff(window, foreground, now); }
+        internal bool KeepFocusHandoff(IntPtr foreground, long now)
+        { return peek.KeepFocusHandoff(foreground, now); }
+        internal bool FocusHandoffReady { get { return peek.FocusHandoffReady; } }
+        internal bool HasFrozenFocusPeek { get { return peek.HasFrozenImage; } }
+        internal IFocusIndicatorHandoff FocusFrameHandoff { get { return peek; } }
+        internal bool LocateSourceWindow { get { return locationOutline != null; } }
         internal ShelfPreviewChooser(List<ShelfWindow> windows, Display target, int dpi, int bottom, Bitmap icon,
             Func<ShelfWindow, bool> validate, Action<ShelfWindow> select)
             : this(windows, target, dpi, bottom, icon, validate, select, new ShelfDwmApi()) { }
@@ -338,16 +452,25 @@ namespace TaskbarSelect
             Func<ShelfWindow, bool> validate, Action<ShelfWindow> select, IShelfThumbnailApi api)
             : this(windows, target, dpi, bottom, icon, validate, select, api, ShelfPreviewAction.ReadSourceDevice) { }
         internal ShelfPreviewChooser(List<ShelfWindow> windows, Display target, int dpi, int bottom, Bitmap icon,
-            Func<ShelfWindow, bool> validate, Action<ShelfWindow> select, IShelfThumbnailApi api, Func<ShelfWindow, string> sourceDevice)
+            Func<ShelfWindow, bool> validate, Action<ShelfWindow> select, IShelfThumbnailApi api, bool locateSourceWindow)
+            : this(windows, target, dpi, bottom, icon, validate, select, api, ShelfPreviewAction.ReadSourceDevice, locateSourceWindow) { }
+        internal ShelfPreviewChooser(List<ShelfWindow> windows, Display target, int dpi, int bottom, Bitmap icon,
+            Func<ShelfWindow, bool> validate, Action<ShelfWindow> select, IShelfThumbnailApi api, Func<ShelfWindow, string> sourceDevice,
+            bool locateSourceWindow = false)
         {
             this.windows = new List<ShelfWindow>(windows); this.dpi = dpi; this.validate = validate; this.select = select; this.api = api;
             this.sourceDevice = sourceDevice;
-            peekTarget = target; PeekOnSourceMonitor = true; peek = new ShelfPeek(validate);
+            peekTarget = target; PeekOnSourceMonitor = true; peek = new ShelfPeek(validate, previewMinimized: locateSourceWindow);
+            if (locateSourceWindow) {
+                locationOutline = new ShelfLocationOutline();
+                locationTimer = new Timer { Interval = 80 };
+                locationTimer.Tick += delegate { UpdateLocationOutline(); };
+            }
             this.icon = icon == null ? null : (Bitmap)icon.Clone();
             previousIcon = Ui.LoadToolbarIcon("play", WindowShelfPolicy.Scale(18, dpi));
             nextIcon = Ui.LoadToolbarIcon("play", WindowShelfPolicy.Scale(18, dpi));
             if (previousIcon != null) previousIcon.RotateFlip(RotateFlipType.RotateNoneFlipX);
-            layout = ShelfPreviewLayout.Create(target, dpi, bottom, windows.Count);
+            layout = ShelfPreviewLayout.Create(target, dpi, bottom, windows.Count, locateSourceWindow);
             Text = windows.Count == 0 ? "Windows" : windows[0].AppName + " windows";
             AccessibleName = Text; AccessibleRole = AccessibleRole.List;
             FormBorderStyle = FormBorderStyle.None; ShowInTaskbar = false;
@@ -373,6 +496,7 @@ namespace TaskbarSelect
             StopPeek();
             if (IsDisposed || !Visible) { if (completed != null) completed(); return; }
             if (IsDismissing || pressed != -1) return;
+            StopLocation();
             dismissCompleted = completed;
             motion.Begin(false, animationClock.ElapsedMilliseconds, AnimationEnabled);
             AdvanceAnimation();
@@ -383,6 +507,7 @@ namespace TaskbarSelect
             dismissCompleted = null;
             motion.Begin(true, animationClock.ElapsedMilliseconds, AnimationEnabled);
             AdvanceAnimation();
+            StartLocation();
         }
         void StopAnimation()
         { animation.Stop(); dismissCompleted = null; motion.Reset(1); visibility = 1; }
@@ -475,15 +600,18 @@ namespace TaskbarSelect
             if (m.Msg == 0x0084) {
                 long position = m.LParam.ToInt64();
                 var point = new Point(unchecked((short)position), unchecked((short)(position >> 16)));
-                // The union host is only a drawing surface between the icon and chooser.
-                if (!layout.Bounds.Contains(point)) { m.Result = new IntPtr(-1); return; }
+                // Only the displayed card or pager owns a click. During reveal
+                // those can sit outside the final layout. The originating icon
+                // and any empty part of the union host stay click-through.
+                m.Result = new IntPtr(Hit(PointToClient(point)) == -1 ? -1 : 1);
+                return;
             }
-            if (m.Msg == 0x0202) {
+            if (m.Msg == 0x0202 || m.Msg == 0x0205) { // WM_LBUTTONUP / WM_RBUTTONUP
                 // WinForms releases capture before raising MouseUp. Keep this press until
                 // its release is evaluated, while unrelated capture loss still cancels.
                 releasing = true;
                 try { base.WndProc(ref m); }
-                finally { releasing = false; pressed = -1; }
+                finally { releasing = false; ClearPress(); }
                 return;
             }
             base.WndProc(ref m);
@@ -500,23 +628,29 @@ namespace TaskbarSelect
                 motion.Reset(AnimationEnabled ? 0 : 1); visibility = AnimationEnabled ? 0 : 1;
                 motion.Begin(true, animationClock.ElapsedMilliseconds, AnimationEnabled);
                 Rebuild(); refresh.Start(); AdvanceAnimation();
+                StartLocation();
             }
-            else { StopPeek(); StopAnimation(); refresh.Stop(); ReleasePage(); }
+            else { StopPeek(); StopLocation(); StopAnimation(); refresh.Stop(); ReleasePage(); }
         }
         protected override void OnHandleDestroyed(EventArgs e)
-        { StopPeek(); StopAnimation(); refresh.Stop(); ReleasePage(); base.OnHandleDestroyed(e); }
+        { StopPeek(); StopLocation(); StopAnimation(); refresh.Stop(); ReleasePage(); base.OnHandleDestroyed(e); }
         protected override void OnHandleCreated(EventArgs e)
-        { base.OnHandleCreated(e); paintFailed = false; motionFailed = false; ConfigurePresentation(); RaiseWithoutActivation(); if (Visible) { Rebuild(); refresh.Start(); } }
+        {
+            base.OnHandleCreated(e); paintFailed = false; motionFailed = false; ConfigurePresentation(); RaiseWithoutActivation();
+            if (Visible) { Rebuild(); refresh.Start(); StartLocation(); }
+        }
         void ReleasePage()
         {
             StopPeek();
+            if (LocateSourceWindow) locationOutline.Hide();
+            locationLabels.Clear();
             accessibilityGeneration++;
             foreach (var thumbnail in thumbnails) thumbnail.Dispose();
             thumbnails.Clear();
         }
         internal void Rebuild()
         {
-            ReleasePage(); pressed = -1; hovered = -1; Capture = false; tips.SetToolTip(this, "");
+            ReleasePage(); ClearPress(); hovered = -1; Capture = false; tips.SetToolTip(this, "");
             if (!IsHandleCreated || !Visible || IsDisposed) return;
             int start = page * layout.Capacity, count = Math.Min(layout.Capacity, windows.Count - start);
             for (int slot = 0; slot < count; slot++) thumbnails.Add(new ShelfThumbnail(api, Handle, windows[start + slot], validate));
@@ -526,13 +660,16 @@ namespace TaskbarSelect
         {
             int next = Math.Max(0, Math.Min(layout.Pages - 1, page + direction));
             if (next == page) return;
-            page = next; Rebuild(); AccessibilityNotifyClients(AccessibleEvents.Reorder, -1);
+            page = next; Rebuild();
+            if (LocateSourceWindow && Visible) locationHover.Suppress(ThumbnailSlot(Cursor.Position));
+            AccessibilityNotifyClients(AccessibleEvents.Reorder, -1);
         }
         internal void RefreshPreviews()
         {
             try {
-                if (pressed != -1) return;
+                if (pressed != -1 || peek.HoldingForFocus) return;
                 for (int slot = 0; slot < thumbnails.Count; slot++) thumbnails[slot].Refresh(layout.Image(slot), VisualBounds, PreviewOpacity);
+                if (LocateSourceWindow) RefreshLocationLabels();
                 UpdateFallbackRegion(); Invalidate();
             } catch (Exception) {
                 refresh.Stop(); ReleasePage(); motionFailed = true;
@@ -542,6 +679,7 @@ namespace TaskbarSelect
         }
         int Hit(Point point)
         {
+            if (!revealOrigin.IsEmpty && revealOrigin.Contains(PointToScreen(point))) return -1;
             if (layout.Pages > 1) {
                 if (page > 0 && VisualBounds(layout.Previous).Contains(point)) return -2;
                 if (page + 1 < layout.Pages && VisualBounds(layout.Next).Contains(point)) return -3;
@@ -552,8 +690,23 @@ namespace TaskbarSelect
         }
         protected override void OnMouseDown(MouseEventArgs e)
         {
-            StopPeek();
-            pressed = e.Button == MouseButtons.Left ? Hit(e.Location) : -1;
+            if (peek.HoldingForFocus) return;
+            int hit = Hit(e.Location);
+            int thumbnail = ThumbnailSlot(PointToScreen(e.Location));
+            bool keepPeek = pressed == -1 && e.Button == MouseButtons.Right && FocusInPlace != null &&
+                thumbnail == hit && HasLocationPeek(hit) && GetForegroundWindow() == peekForeground;
+            if (!keepPeek) StopPeek();
+            if (LocateSourceWindow) {
+                locationHover.Suppress(thumbnail);
+                locationOutline.Hide();
+            }
+            if (pressed != -1) {
+                // A second button during a captured press cancels the gesture.
+                ClearPress(); Capture = false;
+            } else if (e.Button == MouseButtons.Left || (e.Button == MouseButtons.Right && hit >= 0 && FocusInPlace != null)) {
+                pressed = hit;
+                if (hit != -1) pressedButton = e.Button;
+            }
             origin = e.Location; dragged = false;
             dragThreshold = TaskbarInput.DirectDragThreshold(SystemInformation.DragSize, (uint)dpi);
             if (pressed != -1) {
@@ -567,29 +720,48 @@ namespace TaskbarSelect
         { CancelDismiss(); base.OnMouseEnter(e); }
         protected override void OnMouseMove(MouseEventArgs e)
         {
+            if (peek.HoldingForFocus) return;
             CancelDismiss();
-            if (pressed != -1 && WindowShelfPolicy.Dragged(origin, e.Location, dragThreshold)) dragged = true;
+            if (pressed != -1 && WindowShelfPolicy.Dragged(origin, e.Location, dragThreshold)) {
+                dragged = true;
+                if (pressedButton == MouseButtons.Right) StopPeek();
+            }
             int next = Hit(e.Location);
-            if (hovered != next) {
+            if (LocateSourceWindow && locationPreviewSlot >= 0 && ThumbnailSlot(PointToScreen(e.Location)) != locationPreviewSlot) {
                 StopPeek();
+                locationOutline.Hide();
+            }
+            if (hovered != next) {
+                if (pressedButton != MouseButtons.Right || !HasLocationPeek(next)) StopPeek();
                 hovered = next;
                 tips.SetToolTip(this, next == -2 ? "Previous windows" : next == -3 ? "Next windows" : "");
                 Invalidate();
-                if (next >= 0 && pressed == -1) {
+                if (!LocateSourceWindow && next >= 0 && pressed == -1) {
                     peekForeground = GetForegroundWindow();
                     peekDwell.Update(next, animationClock.ElapsedMilliseconds, true);
                     peekTimer.Start();
                 }
+                if (LocateSourceWindow) UpdateLocationOutline();
             }
             base.OnMouseMove(e);
         }
-        protected override void OnMouseLeave(EventArgs e) { StopPeek(); hovered = -1; tips.SetToolTip(this, ""); Invalidate(); base.OnMouseLeave(e); }
+        protected override void OnMouseLeave(EventArgs e)
+        {
+            if (!peek.HoldingForFocus) StopPeek();
+            if (LocateSourceWindow) locationOutline.Hide();
+            hovered = -1; tips.SetToolTip(this, ""); Invalidate(); base.OnMouseLeave(e);
+        }
         void StopPeek()
-        { peekTimer.Stop(); peekDwell.Reset(); peek.Hide(); }
+        {
+            peekTimer.Stop(); peekDwell.Reset(); peek.Hide();
+            peekForeground = IntPtr.Zero;
+            locationPreviewSlot = -1; locationPeekAttempted = false;
+        }
         void UpdatePeek()
         { UpdatePeekInput(Cursor.Position, MouseButtons, GetForegroundWindow(), animationClock.ElapsedMilliseconds); }
         internal void UpdatePeekInput(Point pointer, MouseButtons buttons, IntPtr foreground, long now)
         {
+            if (LocateSourceWindow) return;
             if (IsDisposed || !Visible || IsDismissing || pressed != -1 || Capture || buttons != MouseButtons.None ||
                 foreground != peekForeground || hovered < 0 || Hit(PointToClient(pointer)) != hovered) {
                 StopPeek(); hovered = -1; tips.SetToolTip(this, ""); Invalidate(); return;
@@ -602,8 +774,98 @@ namespace TaskbarSelect
                 peek.Show(window, bounds, PeekAnchor != IntPtr.Zero ? PeekAnchor : Handle)) return;
             StopPeek();
         }
+        int ThumbnailSlot(Point pointer)
+        {
+            if (motion.Active || revealOrigin.Contains(pointer)) return -1;
+            Point client = PointToClient(pointer);
+            int slot = Hit(client);
+            return slot >= 0 && slot < thumbnails.Count && VisualBounds(PreviewBounds(slot)).Contains(client) ? slot : -1;
+        }
+        bool HasLocationPeek(int slot)
+        {
+            return slot >= 0 && slot == locationPreviewSlot && slot < thumbnails.Count && !thumbnails[slot].Invalid &&
+                peek.IsPreviewing(windows[page * layout.Capacity + slot]);
+        }
+        void StartLocation()
+        {
+            if (!LocateSourceWindow || !Visible || IsDismissing) return;
+            if (!locationTimer.Enabled) {
+                locationHover.Reset(GetForegroundWindow());
+                locationTimer.Start();
+            }
+            UpdateLocationOutline();
+        }
+        void StopLocation()
+        {
+            if (!LocateSourceWindow) return;
+            locationTimer.Stop();
+            StopPeek();
+            locationOutline.Hide();
+        }
+        void UpdateLocationOutline()
+        { UpdateLocationInput(Cursor.Position, MouseButtons, GetForegroundWindow(), animationClock.ElapsedMilliseconds); }
+        internal void UpdateLocationInput(Point pointer, MouseButtons buttons, IntPtr foreground, long now)
+        {
+            if (!LocateSourceWindow || IsDisposed || !Visible || IsDismissing || !IsHandleCreated || peek.HoldingForFocus) return;
+            int slot = ThumbnailSlot(pointer);
+            bool desktopAllowsPeek = slot >= 0 && !SystemInformation.HighContrast && FocusIndicatorNative.DesktopAllowed();
+            if (desktopAllowsPeek && pressedButton == MouseButtons.Right && pressed == slot && !dragged &&
+                (buttons & ~MouseButtons.Right) == MouseButtons.None && foreground == peekForeground && HasLocationPeek(slot)) return;
+            bool inputHeld = buttons != MouseButtons.None || pressed != -1 || Capture;
+            if (!locationHover.Update(slot, foreground, inputHeld) || !desktopAllowsPeek || thumbnails[slot].Invalid) {
+                StopPeek();
+                locationOutline.Hide();
+                return;
+            }
+            if (slot != locationPreviewSlot) {
+                StopPeek();
+                locationOutline.Hide();
+                locationPreviewSlot = slot;
+            }
+            if (peek.IsVisible) return;
+            var window = windows[page * layout.Capacity + slot];
+            if (!locationPeekAttempted) {
+                if (!peekDwell.Update(slot, now, true)) return;
+                locationPeekAttempted = true;
+                Rectangle bounds;
+                if (thumbnails[slot].Available && ShelfPeekPlacement.TryRead(window, peekTarget, PeekOnSourceMonitor, out bounds,
+                    previewMinimized: true, cachedFrame: thumbnails[slot].SourceSize) &&
+                    peek.Show(window, bounds, PeekAnchor != IntPtr.Zero ? PeekAnchor : Handle, peekFrameSettings)) {
+                    peekForeground = foreground;
+                    return;
+                }
+            }
+            // The outline rechecks the HWND and process lifetime on every poll.
+            // Full selection validation runs with thumbnail refresh and actual clicks.
+            string device = ShelfPreviewAction.ReadLocationSourceDevice(window);
+            Color accent = SystemInformation.HighContrast ? SystemColors.Highlight : LocationAccent;
+            if (String.IsNullOrWhiteSpace(device) || !locationOutline.Show(window, device, accent, LocationOutlineEnabled)) locationOutline.Hide();
+        }
+        void RefreshLocationLabels()
+        {
+            for (int slot = 0; slot < thumbnails.Count; slot++) {
+                var window = windows[page * layout.Capacity + slot];
+                string label = thumbnails[slot].Invalid ? String.Empty :
+                    ShelfPreviewAction.LocationLabel(window, ShelfPreviewAction.ReadLocationSourceDevice(window));
+                if (slot == locationLabels.Count) locationLabels.Add(label);
+                else if (locationLabels[slot] != label) {
+                    locationLabels[slot] = label;
+                    AccessibilityNotifyClients(AccessibleEvents.DescriptionChange, slot + 1);
+                }
+            }
+        }
+        internal string LocationLabel(int slot)
+        { return slot >= 0 && slot < locationLabels.Count ? locationLabels[slot] : String.Empty; }
+        void ClearPress()
+        { pressed = -1; pressedButton = MouseButtons.None; }
         protected override void OnMouseCaptureChanged(EventArgs e)
-        { if (!Capture && !releasing) { pressed = -1; ResumeReveal(); } base.OnMouseCaptureChanged(e); }
+        {
+            if (!Capture && !releasing) {
+                if (pressedButton == MouseButtons.Right) StopPeek();
+                ClearPress(); ResumeReveal();
+            }
+            base.OnMouseCaptureChanged(e);
+        }
         void ResumeReveal()
         {
             if (IsDisposed || !Visible || visibility == 1 || IsDismissing) return;
@@ -612,22 +874,29 @@ namespace TaskbarSelect
         protected override void OnMouseUp(MouseEventArgs e)
         {
             int expected = pressed;
-            bool activate = e.Button == MouseButtons.Left && expected != -1 && expected == Hit(e.Location) && !dragged &&
+            bool activate = e.Button == pressedButton && expected != -1 && expected == Hit(e.Location) && !dragged &&
                 !WindowShelfPolicy.Dragged(origin, e.Location, dragThreshold);
-            pressed = -1; Capture = false;
+            bool cancelledRight = pressedButton == MouseButtons.Right && !activate;
+            ClearPress(); Capture = false;
             base.OnMouseUp(e);
-            if (activate) ActivateItem(expected);
+            if (cancelledRight) StopPeek();
+            if (activate) ActivateItem(expected, e.Button == MouseButtons.Right);
             ResumeReveal();
         }
-        void ActivateItem(int item)
+        void ActivateItem(int item, bool focusInPlace = false)
         {
             if (IsDisposed || !Visible) return;
-            StopPeek();
+            var action = focusInPlace ? FocusInPlace : select;
+            if (action == null || (focusInPlace && item < 0)) return;
+            bool keepPeek = focusInPlace && HasLocationPeek(item) && GetForegroundWindow() == peekForeground;
+            if (!keepPeek) StopPeek();
+            if (LocateSourceWindow) locationOutline.Hide();
             if (item == -2) ChangePage(-1);
             else if (item == -3) ChangePage(1);
             else if (item >= 0 && item < thumbnails.Count && !thumbnails[item].Invalid) {
                 var window = windows[page * layout.Capacity + item];
-                if (validate(window)) select(window); else RefreshPreviews();
+                try { if (validate(window)) action(window); else RefreshPreviews(); }
+                finally { if (keepPeek && !peek.HoldingForFocus && !IsDisposed) StopPeek(); }
             }
         }
         static Color Ink(bool contrast) { return contrast ? SystemColors.WindowText : Color.FromArgb(235, 237, 240); }
@@ -699,11 +968,18 @@ namespace TaskbarSelect
                     if (icon != null && size > 0) graphics.DrawImage(icon, image.X + (image.Width - size) / 2, image.Y + (image.Height - size) / 2, size, size);
                     else ShelfPaint.Text(graphics, windows[page * layout.Capacity + slot].AppName ?? "Application", Font, image, Ink(contrast), true);
                 }
-                if (hot || !available || !transparent) {
+                if (LocateSourceWindow || hot || !available || !transparent) {
                     if (!transparent) using (var brush = new SolidBrush(contrast && hot ? SystemColors.Highlight : surface)) graphics.FillRectangle(brush, title);
                     string label = invalid ? String.Empty : ActionLabel(slot);
                     string name = invalid ? "Window unavailable" : windows[page * layout.Capacity + slot].ToString();
-                    if (String.IsNullOrEmpty(label)) PaintLabel(graphics, name, title, ink, transparent);
+                    if (LocateSourceWindow) {
+                        PaintLabel(graphics, name, ShelfPreviewAction.LocatorCaptionRow(title, 0), ink, transparent);
+                        string location = LocationLabel(slot);
+                        if (!invalid && !String.IsNullOrEmpty(location))
+                            PaintLabelFont(graphics, location, captionFont, ShelfPreviewAction.LocatorCaptionRow(title, 1), contrast ? ink : LocationAccent, transparent);
+                        if (!String.IsNullOrEmpty(label))
+                            PaintLabelFont(graphics, label, captionFont, ShelfPreviewAction.LocatorCaptionRow(title, 2), ink, transparent);
+                    } else if (String.IsNullOrEmpty(label)) PaintLabel(graphics, name, title, ink, transparent);
                     else {
                         Rectangle nameRow, actionRow;
                         ShelfPreviewAction.CaptionRows(title, out nameRow, out actionRow);
@@ -799,7 +1075,17 @@ namespace TaskbarSelect
             public override AccessibleRole Role { get { return AccessibleRole.PushButton; } }
             string ActionLabel { get { return Current && State != AccessibleStates.Unavailable ? owner.ActionLabel(item) : String.Empty; } }
             public override string DefaultAction { get { return item < 0 ? "Change page" : ShelfPreviewAction.DefaultAction(ActionLabel); } }
-            public override string Description { get { return item < 0 ? base.Description : ShelfPreviewAction.Description(ActionLabel); } }
+            public override string Description
+            {
+                get {
+                    if (item < 0) return base.Description;
+                    string location = Current && State != AccessibleStates.Unavailable ? owner.LocationLabel(item) : String.Empty;
+                    string action = ShelfPreviewAction.Description(ActionLabel);
+                    if (Current && State != AccessibleStates.Unavailable && owner.FocusInPlace != null)
+                        action += " Right-click to focus this window on its current monitor.";
+                    return String.IsNullOrEmpty(location) ? action : location + ". " + action;
+                }
+            }
             public override Rectangle Bounds { get { return Current ? owner.RectangleToScreen(owner.VisualBounds(item == -2 ? owner.layout.Previous : item == -3 ? owner.layout.Next : owner.layout.Tile(item))) : Rectangle.Empty; } }
             public override AccessibleStates State { get { return !Current || (item == -2 && page == 0) || (item == -3 && page + 1 == owner.layout.Pages) ||
                 (item >= 0 && (item >= owner.thumbnails.Count || owner.thumbnails[item].Invalid)) ? AccessibleStates.Unavailable : AccessibleStates.None; } }
@@ -807,10 +1093,11 @@ namespace TaskbarSelect
         }
         protected override void Dispose(bool disposing)
         {
-            if (disposing) { StopAnimation(); refresh.Stop(); ReleasePage(); }
+            if (disposing) { StopLocation(); StopAnimation(); refresh.Stop(); ReleasePage(); }
             base.Dispose(disposing);
             if (disposing) {
                 peekTimer.Dispose(); peek.Dispose(); animation.Dispose(); refresh.Dispose(); tips.Dispose(); titleFont.Dispose(); captionFont.Dispose(); if (icon != null) icon.Dispose();
+                if (LocateSourceWindow) { locationTimer.Dispose(); locationOutline.Dispose(); }
                 if (previousIcon != null) previousIcon.Dispose(); if (nextIcon != null) nextIcon.Dispose();
             }
         }

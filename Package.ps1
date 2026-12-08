@@ -7,6 +7,7 @@ $dist = Join-Path $root 'dist'
 & (Join-Path $root 'Build.ps1') -OutputDirectory $artifacts
 if ($LASTEXITCODE -ne 0) { throw "Build failed: $LASTEXITCODE" }
 $executable = Join-Path $artifacts 'TaskbarSelect.exe'
+$popupCache = Join-Path $artifacts 'MultiAppPopupCache.dll'
 $metadata = [Diagnostics.FileVersionInfo]::GetVersionInfo($executable)
 $version = $metadata.ProductVersion
 $installerLines = Get-Content -LiteralPath (Join-Path $root 'installer\installer.iss')
@@ -14,6 +15,7 @@ $installerVersion = Get-PackageInstallerVersion -Lines $installerLines
 $installerFileVersion = Get-PackageInstallerVersion -Lines $installerLines -Field AppFileVersion
 $notesHeading = Get-Content -LiteralPath (Join-Path $root 'RELEASE_NOTES.md') -TotalCount 1
 Assert-PackageMetadata -Version $version -InstallerVersion $installerVersion -NotesHeading $notesHeading -ReleaseTag $ReleaseTag -Title $metadata.FileDescription -ProductName $metadata.ProductName -FileVersion $metadata.FileVersion -InstallerFileVersion $installerFileVersion
+& (Join-Path $root 'build\Test-PopupReader.ps1') -ReaderPath $popupCache
 function Invoke-PackageBoundedVerifier {
     param([ValidateSet('--verify-production', '--verify-installer-lifecycle', '--self-test-layout-property-native', '--self-test-snap-intent')][string]$Mode, [string]$Stem)
     $output = Join-Path $artifacts ($Stem + '.txt')
@@ -77,23 +79,28 @@ Get-ChildItem -LiteralPath $dist -File | Where-Object { $_.Name.StartsWith($expe
     ForEach-Object { [IO.File]::Delete($_.FullName) }
 $portable = Join-Path $dist ($expectedPrefix + 'portable.zip')
 $packageFiles = @($portable)
-Compress-Archive -Force -Path (Join-Path $artifacts 'TaskbarSelect.exe'), (Join-Path $root 'docs\package\README.md'), (Join-Path $root 'RELEASE_NOTES.md'), (Join-Path $root 'TESTING.md'), (Join-Path $root 'SECURITY.md'), (Join-Path $root 'CHANGELOG.md'), (Join-Path $root 'LICENSE'), (Join-Path $root 'assets\ARTWORK.md') -DestinationPath $portable
+$verifiedFiles = [ordered]@{
+    'TaskbarSelect.exe' = $executable
+    'MultiAppPopupCache.dll' = $popupCache
+    'README.md' = Join-Path $root 'docs\package\README.md'
+    'RELEASE_NOTES.md' = Join-Path $root 'RELEASE_NOTES.md'
+    'TESTING.md' = Join-Path $root 'TESTING.md'
+    'SECURITY.md' = Join-Path $root 'SECURITY.md'
+    'CHANGELOG.md' = Join-Path $root 'CHANGELOG.md'
+    'LICENSE' = Join-Path $root 'LICENSE'
+    'ARTWORK.md' = Join-Path $root 'assets\ARTWORK.md'
+}
+Compress-Archive -Force -LiteralPath @($verifiedFiles.Values) -DestinationPath $portable
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 $archive = [IO.Compression.ZipFile]::OpenRead($portable)
 try {
-    $expectedEntries = @('TaskbarSelect.exe', 'README.md', 'RELEASE_NOTES.md', 'TESTING.md', 'SECURITY.md', 'CHANGELOG.md', 'LICENSE', 'ARTWORK.md')
-    if ($archive.Entries.Count -ne $expectedEntries.Count) { throw 'Portable package contains an unexpected number of entries.' }
-    foreach ($name in $expectedEntries) {
+    if ($archive.Entries.Count -ne $verifiedFiles.Count) { throw 'Portable package contains an unexpected number of entries.' }
+    foreach ($name in $verifiedFiles.Keys) {
         if (-not $archive.GetEntry($name)) { throw "Portable package is missing $name." }
     }
     if ($archive.Entries.Name -contains 'lucide-LICENSE.txt') { throw 'Portable package contains the historical Lucide notice.' }
-    $verifiedFiles = @{
-        'TaskbarSelect.exe' = 'artifacts\TaskbarSelect.exe'; 'README.md' = 'docs\package\README.md'
-        'RELEASE_NOTES.md' = 'RELEASE_NOTES.md'; 'TESTING.md' = 'TESTING.md'; 'SECURITY.md' = 'SECURITY.md'
-        'CHANGELOG.md' = 'CHANGELOG.md'; 'LICENSE' = 'LICENSE'; 'ARTWORK.md' = 'assets\ARTWORK.md'
-    }
     foreach ($entry in $verifiedFiles.GetEnumerator()) {
-        Assert-PackageEntryBytes -Entry $archive.GetEntry($entry.Key) -SourcePath (Join-Path $root $entry.Value)
+        Assert-PackageEntryBytes -Entry $archive.GetEntry($entry.Key) -SourcePath $entry.Value
     }
 } finally { $archive.Dispose() }
 if (-not $SkipInstaller) {
@@ -117,7 +124,8 @@ if (-not $SkipInstaller) {
     $packageFiles += $installer
 }
 $checksum = Join-Path $dist 'SHA256SUMS.txt'
-Get-Item -LiteralPath $packageFiles | ForEach-Object {
+# Include the DLL's raw hash for verification after extraction or installation.
+Get-Item -LiteralPath ($packageFiles + $popupCache) | ForEach-Object {
     $hash = (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
     "$hash  $($_.Name)"
 } | Set-Content -LiteralPath $checksum -Encoding ascii

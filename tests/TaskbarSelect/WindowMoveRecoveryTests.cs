@@ -199,16 +199,24 @@ namespace TaskbarSelect
         {
             using (var fixture = new Fixture(monitors, infos, relative, FormWindowState.Normal, assert)) {
                 var captureApi = fixture.Mover.MoveApi.Capture;
-                int captures = 0;
+                var positionApi = fixture.Mover.MoveApi.Position;
+                bool changed = false;
+                int postMutationFailures = 0;
+                fixture.Mover.MoveApi.Position = delegate(IntPtr window, IntPtr after, int x, int y, int width, int height, uint flags) {
+                    bool accepted = positionApi(window, after, x, y, width, height, flags);
+                    changed |= accepted && window == fixture.Candidate.Handle && Native.MonitorFromWindow(window, 2) == fixture.Target;
+                    return accepted;
+                };
                 fixture.Mover.MoveApi.Capture = delegate(IntPtr window) {
-                    if (++captures == 1) return captureApi(window);
+                    if (!changed || window != fixture.Candidate.Handle) return captureApi(window);
+                    postMutationFailures++;
                     if (throws) throw new InvalidOperationException("Owned post-move capture failure");
                     return null;
                 };
                 bool moved = false, caught = false;
                 try { moved = fixture.Mover.MoveToMonitor(fixture.Candidate.Handle, fixture.Target); }
                 catch (InvalidOperationException error) { if (!throws || error.Message != "Owned post-move capture failure") throw; caught = true; }
-                assert(captures == 2 && moved == !throws && caught == throws && Native.MonitorFromWindow(fixture.Candidate.Handle, 2) == fixture.Target,
+                assert(postMutationFailures > 0 && moved == !throws && caught == throws && Native.MonitorFromWindow(fixture.Candidate.Handle, 2) == fixture.Target,
                     "Post-mutation capture " + (throws ? "exception" : "unavailability") + " follows a real normal move, relative=" + relative);
                 fixture.CheckPartialUndo(assert);
             }

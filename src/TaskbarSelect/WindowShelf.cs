@@ -22,11 +22,12 @@ namespace TaskbarSelect
         internal IntPtr SelectionForeground;
         internal long SelectionTimestamp;
         internal ShelfSelectionOrigin SelectionOrigin;
+        internal bool SelectionHasFrozenPeek;
         public override string ToString() { return String.IsNullOrWhiteSpace(Title) ? (AppName ?? "Application") : Title; }
     }
 
     internal enum ShelfLocalAction { Focus, Minimize, Restore }
-    internal enum ShelfSelectionOrigin { DirectIcon, Chooser }
+    internal enum ShelfSelectionOrigin { DirectIcon, Chooser, ChooserFocusInPlace }
 
     // Session-only authority for a successful explicit local shelf minimize. No titles or history.
     internal sealed class ShelfMinimizeRegistry : IDisposable
@@ -736,6 +737,7 @@ namespace TaskbarSelect
     internal sealed class ShelfPopup : Form
     {
         [DllImport("user32.dll", EntryPoint = "SystemParametersInfoW")] static extern bool SystemParametersInfo(uint action, uint parameter, out int value, uint flags);
+        [DllImport("user32.dll")] static extern bool SetWindowPos(IntPtr window, IntPtr after, int x, int y, int width, int height, uint flags);
         readonly Font popupFont = new Font("Segoe UI", 9);
         readonly bool opaque;
         readonly ShelfMotion motion = new ShelfMotion();
@@ -761,7 +763,7 @@ namespace TaskbarSelect
         {
             this.opaque = opaque;
             Text = name; AccessibleName = name; FormBorderStyle = FormBorderStyle.None;
-            ShowInTaskbar = false; TopMost = true; StartPosition = FormStartPosition.Manual;
+            ShowInTaskbar = false; StartPosition = FormStartPosition.Manual;
             AutoScaleMode = AutoScaleMode.None; BackColor = Ui.Surface; ForeColor = Ui.Text;
             Font = popupFont; DoubleBuffered = false;
             SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.Opaque, true);
@@ -795,7 +797,7 @@ namespace TaskbarSelect
         }
         protected override bool ShowWithoutActivation { get { return true; } }
         protected override CreateParams CreateParams
-        { get { var p = base.CreateParams; p.ExStyle |= 0x80 | 0x08000000; if (UsesLayeredSurface) p.ExStyle |= 0x80000; return p; } }
+        { get { var p = base.CreateParams; p.ExStyle |= 0x8 | 0x80 | 0x08000000; if (UsesLayeredSurface) p.ExStyle |= 0x80000; return p; } }
         protected override void WndProc(ref Message m)
         {
             if (m.Msg == 0x0021) { m.Result = new IntPtr(3); return; }
@@ -815,7 +817,12 @@ namespace TaskbarSelect
             if (value && !Visible) PrepareReveal();
             else if (!value) StopMotion();
             base.SetVisibleCore(value);
-            if (value && Visible && motion.Active) motionTimer.Start();
+            if (value && Visible && IsHandleCreated) {
+                // Managed TopMost makes WinForms focus the form while showing
+                // it. Stack the strip through Win32 without taking focus.
+                SetWindowPos(Handle, new IntPtr(-1), 0, 0, 0, 0, 0x1 | 0x2 | 0x10 | 0x200);
+                if (motion.Active) motionTimer.Start();
+            }
         }
         internal void DismissAnimated(Action complete, Func<bool> returned)
         {
@@ -1087,6 +1094,7 @@ namespace TaskbarSelect
         readonly Action cancelSearchMovement;
         readonly Func<List<Display>> manualSearchTargets;
         readonly Func<ShelfWindow, Display, bool> manualMove;
+        readonly Func<IntPtr, bool> focusedFrameReady;
         readonly ShelfActivationDwell activation = new ShelfActivationDwell();
         readonly Timer timer = new Timer { Interval = WindowShelfPolicy.ActivationPollIntervalMs };
         readonly Stopwatch clock = Stopwatch.StartNew();
@@ -1102,12 +1110,13 @@ namespace TaskbarSelect
         readonly ShelfGroupDwell groupDwell = new ShelfGroupDwell();
         readonly ShelfChooserHover chooserHover = new ShelfChooserHover();
         Rectangle chooserOrigin;
-        readonly Dictionary<ShelfButton, List<ShelfWindow>> groupedButtons = new Dictionary<ShelfButton, List<ShelfWindow>>();
+        readonly Dictionary<ShelfButton, List<ShelfWindow>> previewButtons = new Dictionary<ShelfButton, List<ShelfWindow>>();
         ShelfRequest pending;
         Bitmap fallback;
         int generation, page, dpi = 96;
         long outside = -1;
         bool disposed, latched, activationPreview;
+        ShelfPreviewChooser focusHandoff;
         bool fullscreenEnabled;
         GhostSearchPopup search;
         GhostSearchSession searchSession;
@@ -1126,12 +1135,14 @@ namespace TaskbarSelect
         static Native.MonitorInfo? ReadSearchMonitor(Display display)
         { Native.MonitorInfo monitor; return Native.TryMonitor(display.Device, out monitor) ? (Native.MonitorInfo?)monitor : null; }
         static string ReadSearchIdentity(Display display)
+        { return ReadSearchIdentity(display, DisplayConfigMonitors.Read); }
+        internal static string ReadSearchIdentity(Display display, Func<Dictionary<string, DisplayConfigMonitors.Target>> readActiveTargets)
         {
             if (display == null || String.IsNullOrWhiteSpace(display.Device)) return "";
-            var device = new Native.DisplayDevice { Size = Marshal.SizeOf(typeof(Native.DisplayDevice)) };
-            // Match Native.Displays identity discovery without its mutable cache
-            // or friendly-name/WMI lookup on the background launch worker.
-            return Native.EnumDisplayDevices(display.Device, 0, ref device, 1) ? device.Identity ?? "" : "";
+            // Use the same active target authority as display discovery. A legacy
+            // device entry can still identify an old or disconnected monitor.
+            DisplayConfigMonitors.Target active;
+            return readActiveTargets().TryGetValue(display.Device, out active) ? active.Identity : "";
         }
 
         internal void SetActivationPreview(bool visible)
@@ -1150,7 +1161,8 @@ namespace TaskbarSelect
             : this(targets, exclusions, move, minimized, sensitivity, null) { }
         internal WindowShelfManager(Func<List<Display>> targets, Func<List<AppRule>> exclusions, Func<ShelfWindow, Display, bool> move,
             ShelfMinimizeRegistry minimized, Func<Settings> sensitivity, Action cancelSearchMovement,
-            Func<List<Display>> manualSearchTargets = null, Func<ShelfWindow, Display, bool> manualMove = null)
+            Func<List<Display>> manualSearchTargets = null, Func<ShelfWindow, Display, bool> manualMove = null,
+            Func<IntPtr, bool> focusedFrameReady = null)
         {
             if (targets == null || exclusions == null || move == null) throw new ArgumentNullException();
             this.targets = targets; this.exclusions = exclusions; this.move = move;
@@ -1158,6 +1170,7 @@ namespace TaskbarSelect
             this.sensitivity = sensitivity;
             this.cancelSearchMovement = cancelSearchMovement;
             this.manualSearchTargets = manualSearchTargets; this.manualMove = manualMove;
+            this.focusedFrameReady = focusedFrameReady;
             timer.Tick += delegate { try { Tick(); } catch (Exception) { Dismiss(); } };
         }
         internal void Refresh()
@@ -1184,6 +1197,7 @@ namespace TaskbarSelect
         {
             if (disposed) return false;
             var settings = sensitivity == null ? null : sensitivity();
+            if (chooser != null) chooser.SetPeekFrameSettings(settings);
             bool include = settings != null && settings.AllowMovingFullscreenApps;
             bool changed = activation.Configure(settings == null ? WindowShelfPolicy.DefaultActivationWidth : settings.WindowShelfActivationWidth,
                 settings == null ? WindowShelfPolicy.DefaultActivationHeight : settings.WindowShelfActivationHeight,
@@ -1250,8 +1264,34 @@ namespace TaskbarSelect
             if (chooser == null || !Object.ReferenceEquals(chooserGroup, windows)) return;
             chooserHover.Reset(); chooser.CancelDismiss();
         }
-        void Tick()
+        Display TriggeredDisplay(Point point)
         {
+            foreach (Display display in enabled)
+                if (WindowShelfPolicy.Trigger(display, activation.Width, activation.Height).Contains(point)) return display;
+            return null;
+        }
+        void Tick() { PollPointer(Cursor.Position); }
+        internal IFocusIndicatorHandoff FocusFrameHandoff
+        { get { return focusHandoff == null ? null : focusHandoff.FocusFrameHandoff; } }
+        internal bool HasPreviewChooser { get { return chooser != null || focusHandoff != null; } }
+
+        internal void PollPointer(Point point)
+        {
+            if (disposed || activationPreview) return;
+            if (focusHandoff != null) {
+                var held = focusHandoff;
+                IntPtr foreground = GetForegroundWindow();
+                if (!QuietInput() || (GetAsyncKeyState(27) & 0x8001) != 0 || !ValidTarget(target)) {
+                    Dismiss();
+                    latched = true;
+                } else if (!held.KeepFocusHandoff(foreground, clock.ElapsedMilliseconds)) {
+                    if (held.FocusHandoffReady && focusedFrameReady != null && !focusedFrameReady(foreground)) return;
+                    if (!Object.ReferenceEquals(focusHandoff, held)) return;
+                    Dismiss();
+                    latched = true;
+                }
+                return;
+            }
             // The shared mover pumps messages while it verifies the move. Its
             // own cancellation checks remain active; another shelf tick must
             // not reject the newly arriving fullscreen window or restart search.
@@ -1259,9 +1299,15 @@ namespace TaskbarSelect
                 if ((GetAsyncKeyState(27) & 0x8001) != 0) { Dismiss(); latched = true; }
                 return;
             }
+            // The controller already refreshes the available displays and rules.
+            // Idle pointer polls only need the saved trigger geometry. Recheck the
+            // live taskbar as soon as the pointer reaches it, before any reveal.
+            if (!latched && target == null && search == null && TriggeredDisplay(point) == null) return;
             Refresh(); if (disposed || activationPreview || (enabled.Count == 0 && search == null)) return;
-            Point point = Cursor.Position; long now = clock.ElapsedMilliseconds;
-            if (target != null && !(search != null ? ValidSearchTarget(target) : ValidTarget(target))) { Dismiss(); return; }
+            long now = clock.ElapsedMilliseconds;
+            // Refresh already verified an open Search. Hover-on-trigger still
+            // needs its own live check before it can choose or move a window.
+            if (target != null && search == null && !ValidTarget(target)) { Dismiss(); return; }
             if (target != null && (GetAsyncKeyState(27) & 0x8001) != 0) {
                 if (search != null) CloseSearchAnimated(); else Dismiss();
                 latched = true; return;
@@ -1279,10 +1325,10 @@ namespace TaskbarSelect
                     return;
                 }
                 CompleteRequest();
-                if (shelf != null) CheckGroupHover(point, now);
+                if (shelf != null) CheckPreviewHover(point, now);
                 return;
             }
-            var hovered = enabled.FirstOrDefault(d => WindowShelfPolicy.Trigger(d, activation.Width, activation.Height).Contains(point));
+            var hovered = TriggeredDisplay(point);
             if (hovered == null || !QuietInput()) { Dismiss(); latched = false; return; }
             if (latched) return;
             if (!WindowShelfPolicy.SameTarget(target, hovered)) { Dismiss(); target = hovered; dpi = ReadDpi(target); GetAsyncKeyState(27); }
@@ -1337,7 +1383,7 @@ namespace TaskbarSelect
         }
         void BuildShelf(string empty)
         {
-            CloseChooser(); groupDwell.Reset(); groupedButtons.Clear();
+            CloseChooser(); groupDwell.Reset(); previewButtons.Clear();
             foreach (Control control in shelf.Controls.Cast<Control>().ToArray()) control.Dispose();
             int capacity = Capacity, count = Math.Min(capacity, groups.Count);
             bool paged = groups.Count > capacity; int slot = Slot;
@@ -1354,12 +1400,10 @@ namespace TaskbarSelect
                 string name = group.Count == 1 ? group[0].Title : group[0].AppName + " (" + group.Count + ")";
                 var button = Button(name, fallback, delegate { if (captured.Count == 1) Select(captured[0], ShelfSelectionOrigin.DirectIcon); else OpenChooser(captured); });
                 button.Count = group.Count; button.Tag = group[0].AppKey; PlaceButton(button, x); shelf.Controls.Add(button); x += slot;
-                if (captured.Count > 1) {
-                    groupedButtons.Add(button, captured);
-                    button.MouseEnter += delegate { KeepChooserOpen(captured); groupDwell.Update(captured, clock.ElapsedMilliseconds, QuietInput()); };
-                    button.MouseLeave += delegate { groupDwell.Update(null, clock.ElapsedMilliseconds, true); };
-                    button.MouseDown += delegate { groupDwell.Suppress(captured); };
-                }
+                previewButtons.Add(button, captured);
+                button.MouseEnter += delegate { KeepChooserOpen(captured); groupDwell.Update(captured, clock.ElapsedMilliseconds, QuietInput()); };
+                button.MouseLeave += delegate { groupDwell.Update(null, clock.ElapsedMilliseconds, true); };
+                button.MouseDown += delegate { groupDwell.Suppress(captured); };
             }
             if (paged) AddPageButton(shelf.Width - slot * 2 - Px(8), 1);
             UpdateIcons();
@@ -1564,7 +1608,7 @@ namespace TaskbarSelect
                 request.Complete(result);
             });
         }
-        void CheckGroupHover(Point point, long now)
+        void CheckPreviewHover(Point point, long now)
         {
             if (chooser != null) {
                 if (InsideChooser(point) || chooser.Capture) KeepChooserOpen(chooserGroup);
@@ -1574,7 +1618,7 @@ namespace TaskbarSelect
                 }
             }
             List<ShelfWindow> hovered = null;
-            foreach (var pair in groupedButtons) {
+            foreach (var pair in previewButtons) {
                 if (!pair.Key.IsDisposed && pair.Key.RectangleToScreen(pair.Key.ClientRectangle).Contains(point)) { hovered = pair.Value; break; }
             }
             if (groupDwell.Update(hovered, now, QuietInput()) && !Object.ReferenceEquals(chooserGroup, hovered)) OpenChooser(hovered);
@@ -1592,9 +1636,11 @@ namespace TaskbarSelect
                 delegate(ShelfWindow expected) {
                     ShelfWindow current;
                     return SensitivityMatches() && WindowShelfCatalog.TryReadSelection(expected, destination, exclusions(), minimized, out current, fullscreenEnabled);
-                }, delegate(ShelfWindow selected) { Select(selected, ShelfSelectionOrigin.Chooser); }, new ShelfRecoveryThumbnailApi());
+                }, delegate(ShelfWindow selected) { Select(selected, ShelfSelectionOrigin.Chooser); }, new ShelfRecoveryThumbnailApi(), true);
+            chooser.FocusInPlace = delegate(ShelfWindow selected) { Select(selected, ShelfSelectionOrigin.ChooserFocusInPlace); };
             chooser.PeekAnchor = shelf.Handle;
-            var originButton = groupedButtons.FirstOrDefault(pair => Object.ReferenceEquals(pair.Value, windows)).Key;
+            chooser.SetPeekFrameSettings(sensitivity == null ? null : sensitivity());
+            var originButton = previewButtons.FirstOrDefault(pair => Object.ReferenceEquals(pair.Value, windows)).Key;
             chooserOrigin = originButton != null && !originButton.IsDisposed ? originButton.RectangleToScreen(originButton.ClientRectangle) :
                 new Rectangle(shelf.Left + (shelf.Width - Px(32)) / 2, shelf.Top + Px(7), Px(32), Px(32));
             chooser.SetRevealOrigin(chooserOrigin);
@@ -1613,12 +1659,26 @@ namespace TaskbarSelect
             // must not turn an inactive selection into a minimize action.
             current.SelectionForeground = GetForegroundWindow(); current.SelectionTimestamp = Stopwatch.GetTimestamp();
             current.SelectionOrigin = origin;
-            try { Dismiss(); latched = true; move(current, destination); }
-            finally { current.SelectionForeground = IntPtr.Zero; current.SelectionTimestamp = 0; current.SelectionOrigin = ShelfSelectionOrigin.DirectIcon; }
+            ShelfPreviewChooser heldChooser = null;
+            bool accepted = false;
+            try {
+                var selectedChooser = chooser;
+                if (origin == ShelfSelectionOrigin.ChooserFocusInPlace && selectedChooser != null &&
+                    selectedChooser.BeginFocusHandoff(current, current.SelectionForeground, clock.ElapsedMilliseconds) &&
+                    Object.ReferenceEquals(chooser, selectedChooser)) heldChooser = selectedChooser;
+                if (heldChooser == null) Dismiss(); else focusHandoff = heldChooser;
+                current.SelectionHasFrozenPeek = heldChooser != null && heldChooser.HasFrozenFocusPeek;
+                latched = true;
+                accepted = move(current, destination);
+            } finally {
+                if (!accepted && heldChooser != null && Object.ReferenceEquals(focusHandoff, heldChooser)) Dismiss();
+                current.SelectionForeground = IntPtr.Zero; current.SelectionTimestamp = 0; current.SelectionOrigin = ShelfSelectionOrigin.DirectIcon;
+                current.SelectionHasFrozenPeek = false;
+            }
         }
         void CloseChooser()
         {
-            var closing = chooser; chooser = null; chooserGroup = null;
+            var closing = chooser; chooser = null; chooserGroup = null; focusHandoff = null;
             chooserOrigin = Rectangle.Empty; chooserHover.Reset();
             if (closing != null) closing.Dispose();
         }
@@ -1629,7 +1689,7 @@ namespace TaskbarSelect
             if (searchSession != null) { searchSession.Dispose(); searchSession = null; }
             if (searchLaunch != null) { searchLaunch.Dispose(); searchLaunch = null; }
             var closingSearch = search; search = null; if (closingSearch != null) closingSearch.Dispose();
-            CloseChooser(); groupDwell.Reset(); groupedButtons.Clear(); if (shelf != null) { shelf.Dispose(); shelf = null; }
+            CloseChooser(); groupDwell.Reset(); previewButtons.Clear(); if (shelf != null) { shelf.Dispose(); shelf = null; }
             tips.RemoveAll(); foreach (var icon in icons.Values) icon.Dispose(); icons.Clear();
             if (fallback != null) { fallback.Dispose(); fallback = null; }
             groups = null; target = null; page = 0; outside = -1; activation.Reset();

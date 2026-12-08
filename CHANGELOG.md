@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.0.0-beta.22
+
+- Hover over a window thumbnail on Ghost Bar or the Windows taskbar to preview the window on its own monitor. Right-click to focus it there. With the focus frame enabled, its preview color changes to the configured focus color as the window takes focus.
+- Improve first-click selection in grouped taskbar thumbnails and show the focus animation once the moved window lands.
+- Smooth out resizing when a window moves between displays with different sizes or scaling and **Keep relative size and position** is enabled.
+
 ## 1.0.0-beta.21
 
 - Add an **Administrator support** switch to the update window. If Windows doesn't confirm that support was turned off, keep the verified download available and offer a retry.

@@ -85,8 +85,10 @@ namespace TaskbarSelect
                 // gesture or complete one owned by a different hook generation.
                 if (!MouseHookPacketPolicy.Current(generation, hookGeneration, input.Time, hookRegisteredTick,
                     unchecked((uint)Environment.TickCount), began - hookRegisteredAt <= Stopwatch.Frequency * 2) ||
-                    (mouseHookLifetime != null && mouseHookLifetime.RetirementUncertain))
+                    (mouseHookLifetime != null && mouseHookLifetime.RetirementUncertain)) {
+                    if (message.ToInt32() == LeftButtonUp && click != null && click.PreviewOnly) TraceGroupedQa("preview-up-rejected-by-hook");
                     return CallNextHookEx(IntPtr.Zero, code, message, data);
+                }
                 return MouseEvent(code, message, data);
             }
             finally {

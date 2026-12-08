@@ -214,8 +214,13 @@ namespace TaskbarSelect
                 var held = Snapshot.Read(target.Window);
                 target.Release(); Pump(100); var after = Snapshot.Read(target.Window);
                 Pump(200); var stable = Snapshot.Read(target.Window);
-                assert(SameGeometry(held, after) && SameGeometry(after, stable) && GetForegroundWindow() == foreground,
-                    "Resuming the owned target produces no delayed movement or focus");
+                bool stableOnResume = SameGeometry(held, after);
+                bool stableAfterResume = SameGeometry(after, stable);
+                bool focusPreserved = GetForegroundWindow() == foreground;
+                assert(stableOnResume && stableAfterResume && focusPreserved,
+                    "Resuming the owned target produces no delayed movement or focus: stableOnResume=" + stableOnResume +
+                    ", stableAfterResume=" + stableAfterResume + ", focusPreserved=" + focusPreserved +
+                    ", afterChange=" + afterChange + ", cancel=" + cancel);
                 assert(afterChange ? !SameGeometry(target.Before, held) : SameGeometry(target.Before, held),
                     "Native handler stage distinguishes already-applied geometry from a cancelled initial change");
                 mover.Enabled = true;

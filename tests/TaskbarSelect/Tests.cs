@@ -11,6 +11,150 @@ namespace TaskbarSelect
     internal static class Tests
     {
         static int count;
+        internal static int RunClickReliability(bool native)
+        {
+            int failures = 0;
+            Action<string, Action> verify = delegate(string title, Action test) {
+                int before = count;
+                try { test(); Console.WriteLine("PASS: {0} ({1} checks).", title, count - before); }
+                catch (Exception failure) { failures++; Console.Error.WriteLine(title + ": " + failure.Message); }
+            };
+            if (native) {
+                Native.SetProcessDpiAwarenessContext(new IntPtr(-4));
+                verify("Ghost Bar animated pointer routing", delegate { ShelfPreviewTests.RunAnimatedHitTesting(Assert); });
+                verify("Ghost Bar strip reveal focus", delegate { WindowShelfTests.RunPopupRevealFocus(Assert); });
+                verify("Ghost Bar direct icon and control activation", delegate { WindowShelfTests.RunActivation(Assert); });
+                verify("Ghost Bar native thumbnail lifecycle", delegate { ShelfPreviewTests.RunNative(Assert); });
+                verify("Taskbar foreground callback ordering", TaskbarForegroundCallbackChecks);
+                verify("Shared move confirmation", delegate { MovementFixTests.RunOrdinaryMoveReadback(Assert); });
+                verify("Ghost Bar focus on the source monitor", ShelfFocusInPlaceChecks);
+            } else {
+                verify("Taskbar foreground timestamp ordering", delegate { TaskbarNativeSelectionTests.RunForegroundOrdering(Assert); });
+                verify("Obsolete taskbar verification", delegate { TaskbarTargetRecoveryTests.RunSupersededVerification(Assert); });
+                verify("Taskbar grouped button proof", GroupedButtonChecks);
+                verify("Taskbar grouped preview click release", PreviewReleaseChecks);
+                verify("Taskbar Explorer preview release proof", ExplorerPreviewReleaseChecks);
+                verify("Taskbar native preview selection", NativePreviewChecks);
+                verify("Taskbar first click on a minimized thumbnail", MinimizedThumbnailLeftClickChecks);
+            }
+            return failures == 0 ? 0 : 1;
+        }
+
+        static void TaskbarForegroundCallbackChecks()
+        {
+            const System.Reflection.BindingFlags hidden = System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic;
+            var type = typeof(TaskbarMover);
+            var callback = type.GetMethod("ForegroundEvent", hidden);
+            var selected = type.GetField("activatedWindow", hidden);
+            var click = type.GetField("click", hidden);
+            // Deliver timestamps through the real hook callback against one
+            // owned HWND. No hook registration or input injection is needed.
+            using (var window = new ArrangedUndoFixture { Text = "Taskbar Select foreground test fixture", ShowInTaskbar = false })
+            using (var mover = new TaskbarMover(new TaskbarTargets(), delegate { throw new InvalidOperationException("Replay forbidden"); },
+                delegate { return IntPtr.Zero; }, false)) {
+                mover.Enabled = true;
+                uint down = unchecked((uint)Environment.TickCount - 50u);
+                click.SetValue(mover, new TaskbarMover.Click {
+                    Taskbar = new IntPtr(1), NativeGesture = true, NativeDownTime = down, Verification = new TaskbarTargets.Probe()
+                });
+                callback.Invoke(mover, new object[] { IntPtr.Zero, 3u, window.Handle, 0, 0, 0u, unchecked(down - 1u) });
+                Assert((IntPtr)selected.GetValue(mover) == IntPtr.Zero, "A stale foreground callback leaves the new physical taskbar click waiting for its selection.");
+                callback.Invoke(mover, new object[] { IntPtr.Zero, 3u, window.Handle, 0, 0, 0u, unchecked(down + 1u) });
+                Assert((IntPtr)selected.GetValue(mover) == window.Handle, "The later selection is recorded even while the icon reader is pending.");
+            }
+        }
+
+        internal static int RunBugHunt()
+        {
+            int checks = 0, failures = 0;
+            Action<bool, string> check = delegate(bool passed, string message) {
+                checks++;
+                if (!passed) { failures++; Console.Error.WriteLine(message); }
+            };
+            try {
+                MinimizeUndoTests.RunArrangedMoveUndo(check);
+                KeyboardSearchManagerTests.ActiveMonitorIdentityChecks(check);
+                Console.WriteLine("Bug hunt: {0}/{1} focused checks passed.", checks - failures, checks);
+                return failures == 0 ? 0 : 1;
+            } catch (Exception error) { Console.Error.WriteLine(error); return 1; }
+        }
+
+        sealed class ArrangedUndoFixture : Form
+        {
+            [System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential)]
+            struct WindowPosition
+            {
+                internal IntPtr Window, InsertAfter;
+                internal int X, Y, Width, Height;
+                internal uint Flags;
+            }
+
+            internal bool ConstrainPosition;
+            internal bool RejectedChange;
+            protected override bool ShowWithoutActivation { get { return true; } }
+            protected override CreateParams CreateParams
+            {
+                get { var parameters = base.CreateParams; parameters.ExStyle |= 0x08000080; return parameters; }
+            }
+            protected override void WndProc(ref Message message)
+            {
+                if (ConstrainPosition && message.Msg == 0x0046 && message.LParam != IntPtr.Zero) {
+                    var position = (WindowPosition)System.Runtime.InteropServices.Marshal.PtrToStructure(message.LParam, typeof(WindowPosition));
+                    if ((position.Flags & 0x2) == 0) RejectedChange = true;
+                    position.Flags |= 0x3;
+                    System.Runtime.InteropServices.Marshal.StructureToPtr(position, message.LParam, false);
+                }
+                base.WndProc(ref message);
+            }
+        }
+
+        internal static int RunBugHuntNative()
+        {
+            try {
+                Native.SetProcessDpiAwarenessContext(new IntPtr(-4));
+                var work = Screen.PrimaryScreen.WorkingArea;
+                using (var window = new ArrangedUndoFixture { Text = "Taskbar Select Undo test fixture", ShowInTaskbar = false,
+                    StartPosition = FormStartPosition.Manual, Bounds = new Rectangle(work.Left + 80, work.Top + 80, 380, 250) }) {
+                    window.Show(); Native.ShowWindowAsync(window.Handle, 8); Application.DoEvents();
+                    var entry = WindowHistory.Capture(window.Handle);
+                    Native.Rect original;
+                    Assert(Native.GetWindowRect(window.Handle, out original) && entry != null, "Windows can capture the owned Undo fixture.");
+                    entry.ArrangedBounds = original;
+                    var history = new WindowHistory();
+                    history.Remember(entry);
+                    window.Location = new Point(window.Left + 150, window.Top + 120);
+                    Application.DoEvents();
+                    Native.Rect moved;
+                    Assert(Native.GetWindowRect(window.Handle, out moved) && !AreaPolicy.Equal(moved, original), "The fixture has moved away from its saved geometry.");
+                    var foreground = TaskbarMover.ForegroundWindow();
+                    window.ConstrainPosition = true;
+                    bool undone = history.Undo();
+                    Native.Rect constrained;
+                    Assert(window.RejectedChange && Native.GetWindowRect(window.Handle, out constrained) && AreaPolicy.Equal(constrained, moved),
+                        "The owned window rejects native positioning through WM_WINDOWPOSCHANGING.");
+                    Assert(!undone && history.Available, "Undo keeps the history entry when Windows accepts the call but the owned window keeps its geometry.");
+                    window.ConstrainPosition = false;
+                    Native.Rect restored;
+                    Assert(history.Undo() && Native.GetWindowRect(window.Handle, out restored) && AreaPolicy.Equal(restored, original) && !history.Available,
+                        "Retry consumes the entry only after Windows applies the original rectangle.");
+                    Assert(TaskbarMover.ForegroundWindow() == foreground, "The owned Undo test preserves desktop foreground focus.");
+                }
+                Console.WriteLine("Bug hunt native: {0} arranged Undo checks passed.", count);
+                return 0;
+            } catch (Exception error) { Console.Error.WriteLine(error); return 1; }
+        }
+
+        internal static int RunPerformanceChecks()
+        {
+            try {
+                int start = count;
+                WindowShelfTests.RunIdlePointerRefresh(Assert);
+                PinnedWindowIndicatorTests.Run(Assert);
+                Console.WriteLine("Performance: {0} idle and pin checks passed.", count - start);
+                return ShelfPreviewTests.RunLocatorTester();
+            } catch (Exception error) { Console.Error.WriteLine(error); return 1; }
+        }
+
         static void PinIndicatorChecks()
         {
             PinnedCornerPaintTests.Run(Assert);
@@ -226,8 +370,8 @@ namespace TaskbarSelect
                     var visible = PlacementRect(hidden.Right - 800, hidden.Bottom - 900, 800, 900);
                     var outer = OuterFrame(visible, margins[0], margins[1], margins[2], margins[3]);
                     var mapped = TaskbarMover.MapFramedWindow(outer, visible, hidden, taskbar, relative);
-                    int height = relative ? 860 : 900;
-                    var expectedVisible = PlacementRect(taskbar.Right - 800, taskbar.Bottom - height, 800, height);
+                    int width = relative ? 782 : 800, height = relative ? 880 : 900;
+                    var expectedVisible = PlacementRect(taskbar.Right - width, taskbar.Bottom - height, width, height);
                     Assert(AreaPolicy.Equal(mapped, OuterFrame(expectedVisible, margins[0], margins[1], margins[2], margins[3])),
                         "Visible right/bottom edges remain flush with asymmetric or absent frame margins, relative=" + relative);
                     Assert(AreaPolicy.Equal(TaskbarMover.MapFramedWindow(mapped, expectedVisible, taskbar, hidden, relative), outer),
@@ -239,11 +383,11 @@ namespace TaskbarSelect
             foreach (bool relative in new[] { false, true }) {
                 var fullHeight = PlacementRect(-960, -120, 960, 1080);
                 var outer = OuterFrame(fullHeight, 7, 0, 7, 7);
-                var mapped = TaskbarMover.MapFramedWindow(outer, fullHeight, hidden, taskbar, relative);
+                var mapped = TaskbarMover.MapFramedWindow(outer, fullHeight, hidden, taskbar, relative, true);
                 var expected = PlacementRect(960, 0, 960, 1032);
                 Assert(AreaPolicy.Equal(mapped, OuterFrame(expected, 7, 0, 7, 7)),
                     "Tall snapped-shaped frame fits visible work height without right/bottom gaps");
-                var back = TaskbarMover.MapFramedWindow(mapped, expected, taskbar, hidden, relative);
+                var back = TaskbarMover.MapFramedWindow(mapped, expected, taskbar, hidden, relative, true);
                 Assert(back.Right == outer.Right && back.Top == outer.Top && back.Bottom - back.Top == (relative ? 1087 : 1039),
                     "Clipped keep-size does not silently regrow; proportional mode restores this height");
             }
@@ -435,6 +579,7 @@ namespace TaskbarSelect
             try {
                 RelativeMoveChainChecks();
                 ArrangedRelativeMoveChainChecks();
+                ProportionalWindowSizingChecks();
                 Console.WriteLine("PASS: " + (count - start) + " relative move geometry checks.");
                 if (native) RelativeMoveNativeCycle();
                 return 0;
@@ -555,14 +700,14 @@ namespace TaskbarSelect
                 Work = PlacementRect(0, 1440, 1024, 600) };
             var originalVisible = PlacementRect(-380, 20, 380, 1020);
             var original = OuterFrame(originalVisible, 7, 0, 7, 7);
-            var secondVisible = PlacementRect(4100, 19, 380, 975);
+            var secondVisible = PlacementRect(4109, 12, 371, 997);
             var secondOuter = OuterFrame(secondVisible, 7, 0, 7, 7);
             var firstLeg = TaskbarMover.ReturnPlacement.CreateRelative(null, PlacementEntry(origin), PlacementEntry(second),
                 original, originalVisible, secondOuter, secondVisible, second);
             Assert(firstLeg != null && firstLeg.HasRelativeAnchor, "The first relative move retains the origin window layout");
 
             Native.Rect requested;
-            var mainVisible = PlacementRect(2053, 26, 507, 1315);
+            var mainVisible = PlacementRect(2062, 18, 498, 1337);
             Assert(TaskbarMover.ReturnPlacement.TryMapRelative(firstLeg, PlacementEntry(second), secondOuter, secondVisible,
                 main, origin, out requested) && AreaPolicy.Equal(requested, OuterFrame(mainVisible, 7, 0, 7, 7)),
                 "4→1→2 preserves proportional width, height, and right-edge placement");
@@ -572,14 +717,14 @@ namespace TaskbarSelect
                 secondOuter, secondVisible, mainOuter, mainVisible, main);
             Assert(secondLeg != null && secondLeg.HasRelativeAnchor, "A verified change of frame margins keeps the origin layout");
 
-            var smallRequestedVisible = PlacementRect(821, 1451, 203, 567);
+            var smallRequestedVisible = PlacementRect(817, 1455, 207, 555);
             Assert(TaskbarMover.ReturnPlacement.TryMapRelative(secondLeg, PlacementEntry(main), mainOuter, mainVisible,
                 small, origin, out requested) && AreaPolicy.Equal(requested, OuterFrame(smallRequestedVisible, 9, 1, 9, 9)),
                 "The 1024×600 display requests the original proportions using the current frame margins");
             // The window refuses to shrink below 380px and the move fits it against the right edge.
-            var smallActualVisible = PlacementRect(644, 1451, 380, 567);
+            var smallActualVisible = PlacementRect(644, 1455, 380, 555);
             var smallActual = OuterFrame(smallActualVisible, 7, 0, 7, 7);
-            var clippedVisible = PlacementRect(smallRequestedVisible.Left, smallRequestedVisible.Top, 380, 567);
+            var clippedVisible = PlacementRect(smallRequestedVisible.Left, smallRequestedVisible.Top, 380, 555);
             Native.Rect fitted;
             Assert(TaskbarMover.TryFitMovedWindow(OuterFrame(clippedVisible, 7, 0, 7, 7), clippedVisible,
                 small.Work, out fitted) && AreaPolicy.Equal(fitted, smallActual),
@@ -651,6 +796,24 @@ namespace TaskbarSelect
             Assert(TaskbarMover.TryFitMovedWindow(offscreenOuter, new Native.Rect(), negativeWork, out fitted) &&
                 AreaPolicy.Equal(fitted, PlacementRect(-1600, -460, 500, 460)),
                 "When a visible frame cannot be measured, fit the outer bounds against the destination work area");
+        }
+
+        static void ProportionalWindowSizingChecks()
+        {
+            var landscape = PlacementRect(-1920, 0, 1920, 1080);
+            var portrait = PlacementRect(0, -600, 1080, 1920);
+            var wideWindow = PlacementRect(-1500, 180, 1500, 900);
+            var tallWindow = PlacementRect(180, -180, 900, 1500);
+            Assert(AreaPolicy.Equal(TaskbarMover.MapRelativeToWorkArea(wideWindow, landscape, portrait),
+                PlacementRect(0, 672, 1080, 648)), "A wide floating window shrinks proportionally to fit a portrait display");
+            Assert(AreaPolicy.Equal(TaskbarMover.MapRelativeToWorkArea(tallWindow, portrait, landscape),
+                PlacementRect(-648, 0, 648, 1080)), "A tall floating window shrinks proportionally to fit a landscape display");
+            var floating = PlacementRect(-800, 0, 800, 600);
+            Assert(AreaPolicy.Equal(TaskbarMover.MapRelativeToWorkArea(floating, landscape, portrait),
+                PlacementRect(280, -600, 800, 600)), "Turning an equal-area display sideways keeps a fitting window the same size");
+            var peer = PlacementRect(3816, 1447, 1920, 1080);
+            Assert(AreaPolicy.Equal(TaskbarMover.MapRelativeToWorkArea(floating, landscape, peer),
+                PlacementRect(4936, 1447, 800, 600)), "Equal landscape work areas preserve size and relative placement");
         }
 
         static Native.Rect ReadPlacementFrame(IntPtr window, out Native.Rect outer)
@@ -1586,6 +1749,63 @@ namespace TaskbarSelect
                     "Closing a retained HWND prunes authority without creating history");
             }
         }
+        static void ShelfFocusInPlaceChecks()
+        {
+            var displays = Native.Displays();
+            var primary = displays.Find(display => display.Primary);
+            var shelfDisplay = displays.Find(display => !display.Primary);
+            if (primary == null || shelfDisplay == null) {
+                Console.WriteLine("SKIP: Ghost Bar focus in place needs two displays.");
+                return;
+            }
+            var bounds = new Rectangle(primary.X + 80, primary.Y + 80, 360, 260);
+            using (var window = new ShelfMovementFixture { Text = "Owned Ghost Bar focus in place fixture", Opacity = 0,
+                StartPosition = FormStartPosition.Manual, Bounds = bounds })
+            using (var mover = new TaskbarMover(new TaskbarTargets(), delegate { throw new InvalidOperationException("Input replay forbidden"); },
+                delegate { return window.Handle; }, false)) {
+                ShowOwnedShelfMovementFixture(window);
+                mover.Enabled = true;
+                mover.MoveApi.Modifiers = delegate { return 0; };
+                mover.MoveApi.Position = delegate { throw new InvalidOperationException("Focus in place must not position the source"); };
+                mover.MoveApi.Placement = delegate(IntPtr handle, ref WindowHistory.Placement placement) {
+                    throw new InvalidOperationException("Focus in place must not rewrite native placement");
+                };
+                int focusRequests = 0;
+                mover.MoveApi.Focus = delegate(IntPtr handle) { focusRequests++; return handle == window.Handle; };
+                ShelfWindow selected;
+                Assert(WindowShelfCatalog.TryReadWindow(window.Handle, out selected), "The owned fixture has a valid Ghost Bar identity");
+                selected.SelectionOrigin = ShelfSelectionOrigin.ChooserFocusInPlace;
+                IntPtr monitor = Native.MonitorFromWindow(window.Handle, 2);
+                Native.MonitorInfo source, destination;
+                Assert(Native.TryMonitor(primary.Device, out source) && Native.TryMonitor(shelfDisplay.Device, out destination) &&
+                    !TaskbarMover.ReturnPlacement.SameMonitor(source, destination), "The source and Ghost Bar are on different displays");
+                Assert(mover.MoveFromShelf(selected, shelfDisplay) && (focusRequests == 1 || TaskbarMover.ForegroundWindow() == window.Handle) &&
+                    window.Bounds == bounds && Native.MonitorFromWindow(window.Handle, 2) == monitor && !mover.CanUndo,
+                    "Right-click focus reaches the owned window on its primary source monitor without moving or adding Undo");
+                foreach (bool maximized in new[] { false, true }) {
+                    window.WindowState = maximized ? FormWindowState.Maximized : FormWindowState.Normal;
+                    Application.DoEvents();
+                    var before = ShelfPlacement(window.Handle);
+                    window.WindowState = FormWindowState.Minimized;
+                    Application.DoEvents();
+                    Assert(mover.MoveFromShelf(selected, shelfDisplay), "Focus in place accepts a minimized window on another monitor");
+                    WaitFor(delegate { return window.WindowState == (maximized ? FormWindowState.Maximized : FormWindowState.Normal); });
+                    var after = ShelfPlacement(window.Handle);
+                    Assert(Native.MonitorFromWindow(window.Handle, 2) == monitor &&
+                        before.ShowCommand == after.ShowCommand && AreaPolicy.Equal(before.NormalPosition, after.NormalPosition) && !mover.CanUndo,
+                        "Focus in place restores the prior state and source monitor without rewriting placement or adding Undo");
+                }
+                int acceptedRequests = focusRequests;
+                selected.SelectionTimestamp = System.Diagnostics.Stopwatch.GetTimestamp() - 2 * System.Diagnostics.Stopwatch.Frequency;
+                Assert(!mover.MoveFromShelf(selected, shelfDisplay) && focusRequests == acceptedRequests,
+                    "A stale right-click cannot request focus");
+                selected.SelectionTimestamp = 0;
+                selected.ProcessStarted++;
+                Assert(!mover.MoveFromShelf(selected, shelfDisplay) && focusRequests == acceptedRequests && !mover.CanUndo,
+                    "A reused window identity cannot receive the right-click action");
+            }
+        }
+
         static void WindowShelfLocalActionChecks()
         {
             var displays = Native.Displays();
@@ -1689,7 +1909,7 @@ namespace TaskbarSelect
                         Application.DoEvents();
                         var saved = ShelfPlacement(window.Handle);
                         Assert(mover.MoveToMonitor(window.Handle, targetMonitor), "Undo state fixture moves using the existing mover without a shelf restore: savedMaximized=" + savedMaximized +
-                            ", relative=" + relative + ", status=" + mover.LastStatus);
+                            ", relative=" + relative + ", status=" + mover.LastStatus + ", movement=" + mover.MovementDiagnostic);
                         window.WindowState = currentMaximized ? FormWindowState.Maximized : FormWindowState.Normal; Application.DoEvents();
                         Assert(mover.Undo(), "Undo accepts a saved normal/maximized state after the current state changes: savedMaximized=" + savedMaximized +
                             ", currentMaximized=" + currentMaximized + ", relative=" + relative + ", status=" + mover.LastStatus);
@@ -2511,6 +2731,290 @@ namespace TaskbarSelect
             Assert(TaskbarTargets.SelectPreviewElement(elements, leftPoint, 77, delegate { return IntPtr.Zero; }) == null,
                 "Unavailable or ambiguous window names cannot be guessed from geometry");
         }
+        static void GroupedButtonChecks()
+        {
+            var taskbar = new IntPtr(10);
+            var monitor = new IntPtr(20);
+            var press = new DateTime(2026, 12, 1, 12, 0, 0, DateTimeKind.Utc);
+            var release = press.AddMilliseconds(120);
+            var thumbnailRelease = release.AddMilliseconds(250);
+            var verification = new TaskbarTargets.Probe();
+            var preceding = new TaskbarMover.Click {
+                Time = press, ReleasedAt = release, Taskbar = taskbar, TargetMonitor = monitor, Verification = verification,
+                Position = new TaskbarMover.Point { X = 140, Y = 690 }
+            };
+            Assert(!TaskbarMover.CanUseGroupButton(preceding, monitor, release.AddTicks(-1)),
+                "A verified or pending group button cannot be reused before its own mouse-up");
+            Assert(TaskbarMover.CanUseGroupButton(preceding, monitor, release) &&
+                TaskbarMover.CanUseGroupButton(preceding, monitor, release.AddSeconds(3)),
+                "The same monitor can reuse a pending group probe from mouse-up through the three-second boundary");
+            Assert(!TaskbarMover.CanUseGroupButton(preceding, monitor, release.AddSeconds(3).AddTicks(1)),
+                "The original group button probe cannot authorize a delayed thumbnail click");
+            Assert(!TaskbarMover.CanUseGroupButton(preceding, new IntPtr(21), release) &&
+                !TaskbarMover.CanUseGroupButton(preceding, IntPtr.Zero, release),
+                "A group button probe belongs to its original monitor");
+            preceding.ReleasedAt = DateTime.MinValue;
+            Assert(!TaskbarMover.CanUseGroupButton(preceding, monitor, release), "A held button has no preceding selection proof");
+            preceding.ReleasedAt = release;
+            preceding.PreviewOnly = true;
+            Assert(!TaskbarMover.CanUseGroupButton(preceding, monitor, release), "A preceding thumbnail click is not a group button press");
+            preceding.PreviewOnly = false;
+            preceding.Verification = null;
+            Assert(!TaskbarMover.CanUseGroupButton(preceding, monitor, release), "A prior group button needs its own verification probe");
+            preceding.Verification = verification;
+
+            var buttonBounds = new Native.Rect { Left = 120, Top = 670, Right = 160, Bottom = 710 };
+            var taskbarBounds = new Native.Rect { Left = 0, Top = 660, Right = 1200, Bottom = 720 };
+            var members = new[] {
+                new TaskbarTargets.WindowIdentity { Window = new IntPtr(30), Process = 40 },
+                new TaskbarTargets.WindowIdentity { Window = new IntPtr(31), Process = 40 }
+            };
+            var origin = new TaskbarTargets.Target {
+                Taskbar = taskbar, TaskbarBounds = taskbarBounds, Captured = release.AddMilliseconds(50), Windows = members,
+                Button = new TaskbarMover.Click { AppId = "Neutral.Grouped", Grouped = true, ButtonBounds = buttonBounds }
+            };
+            Assert(TaskbarMover.ProvedGroupButton(preceding, origin, thumbnailRelease),
+                "A cold group click accepts both siblings proved after the button press and before thumbnail release");
+            origin.Captured = thumbnailRelease;
+            Assert(!TaskbarMover.ProvedGroupButton(preceding, origin, thumbnailRelease),
+                "A tied timestamp cannot prove that the group snapshot predates mouse-up");
+            origin.Captured = thumbnailRelease.AddTicks(1);
+            Assert(!TaskbarMover.ProvedGroupButton(preceding, origin, thumbnailRelease),
+                "A post-selection app window set cannot establish prior group membership");
+            origin.Captured = press.AddTicks(-1);
+            Assert(!TaskbarMover.ProvedGroupButton(preceding, origin, thumbnailRelease),
+                "A group snapshot from before the original button press cannot prove a cold click");
+            origin.Captured = release;
+            origin.Windows = new[] { members[0] };
+            Assert(!TaskbarMover.ProvedGroupButton(preceding, origin, thumbnailRelease),
+                "A group caption with only one resolved sibling does not prove selection");
+            origin.Windows = members;
+            origin.Button.Grouped = false;
+            Assert(!TaskbarMover.ProvedGroupButton(preceding, origin, thumbnailRelease), "An ungrouped button is ineligible even with two matching windows");
+            origin.Button.Grouped = true;
+            origin.Taskbar = new IntPtr(11);
+            Assert(!TaskbarMover.ProvedGroupButton(preceding, origin, thumbnailRelease), "A proof for another taskbar cannot supply this group's origin");
+            origin.Taskbar = taskbar;
+            preceding.Position.X = buttonBounds.Right;
+            Assert(!TaskbarMover.ProvedGroupButton(preceding, origin, thumbnailRelease), "The original button point must still lie within the proved group");
+            preceding.Position.X = 140;
+            preceding.Origin = new TaskbarTargets.Target {
+                Taskbar = taskbar, TaskbarBounds = taskbarBounds,
+                Button = new TaskbarMover.Click { AppId = "Neutral.Grouped", Grouped = true, ButtonBounds = buttonBounds }
+            };
+            Assert(TaskbarMover.ProvedGroupButton(preceding, origin, thumbnailRelease), "A warm prior origin can be verified against the same group button");
+            origin.Button.AppId = "Neutral.Changed";
+            Assert(!TaskbarMover.ProvedGroupButton(preceding, origin, thumbnailRelease),
+                "A different fresh app cannot replace the button identified at the original press even at identical coordinates");
+        }
+
+        static void PreviewReleaseChecks()
+        {
+            var pressed = new TaskbarMover.Point { X = -400, Y = 700 };
+            var nativeDragSize = new Size(4, 4);
+            var threshold = TaskbarInput.DirectDragThreshold(nativeDragSize, 96);
+            for (int pixels = 2; pixels < 8; pixels++) {
+                var horizontal = new TaskbarMover.Point { X = pressed.X + pixels, Y = pressed.Y };
+                var vertical = new TaskbarMover.Point { X = pressed.X, Y = pressed.Y - pixels };
+                Assert(!TaskbarMover.IsPreviewReleaseCancelled(pressed, horizontal, threshold, false) &&
+                    !TaskbarMover.IsPreviewReleaseCancelled(pressed, vertical, threshold, false),
+                    "Thumbnail release allows " + pixels + " pixels of pointer jitter at 96 DPI");
+            }
+            Assert(TaskbarMover.IsPreviewReleaseCancelled(pressed,
+                new TaskbarMover.Point { X = pressed.X + 8, Y = pressed.Y }, threshold, false) &&
+                TaskbarMover.IsPreviewReleaseCancelled(pressed,
+                new TaskbarMover.Point { X = pressed.X, Y = pressed.Y - 8 }, threshold, false),
+                "An eight-pixel drag cancels thumbnail selection at 96 DPI");
+
+            threshold = TaskbarInput.DirectDragThreshold(nativeDragSize, 144);
+            Assert(!TaskbarMover.IsPreviewReleaseCancelled(pressed,
+                new TaskbarMover.Point { X = pressed.X - 11, Y = pressed.Y + 11 }, threshold, false),
+                "Eleven pixels on either axis still allow thumbnail release at 144 DPI");
+            Assert(TaskbarMover.IsPreviewReleaseCancelled(pressed,
+                new TaskbarMover.Point { X = pressed.X, Y = pressed.Y + 12 }, threshold, false),
+                "A twelve-pixel drag cancels thumbnail selection at 144 DPI");
+            Assert(TaskbarMover.IsPreviewReleaseCancelled(pressed, pressed, threshold, true),
+                "A modified thumbnail release cancels even when the pointer is stationary");
+        }
+
+        static void ExplorerPreviewReleaseChecks()
+        {
+            var popup = new IntPtr(10);
+            var monitor = new IntPtr(20);
+            Assert(TaskbarMover.CanFollowExplorerPreviewRelease(false, true, 100, 100, popup, popup, monitor, monitor),
+                "An Explorer popup release can share the press timestamp");
+            Assert(TaskbarMover.CanFollowExplorerPreviewRelease(false, true, 100, 350, popup, popup, monitor, monitor) &&
+                !TaskbarMover.CanFollowExplorerPreviewRelease(false, true, 100, 351, popup, popup, monitor, monitor),
+                "The same-popup release is eligible through exactly 250 milliseconds");
+            Assert(!TaskbarMover.CanFollowExplorerPreviewRelease(false, true, 100, 99, popup, popup, monitor, monitor),
+                "A release timestamped before mouse-down cannot establish popup continuity");
+            Assert(TaskbarMover.CanFollowExplorerPreviewRelease(false, true, UInt32.MaxValue - 99, 150, popup, popup, monitor, monitor) &&
+                !TaskbarMover.CanFollowExplorerPreviewRelease(false, true, UInt32.MaxValue - 99, 151, popup, popup, monitor, monitor),
+                "The 250-millisecond preview release deadline survives tick-count wraparound");
+            Assert(!TaskbarMover.CanFollowExplorerPreviewRelease(true, true, 100, 120, popup, popup, monitor, monitor),
+                "A modified release cannot follow Explorer selection");
+            Assert(!TaskbarMover.CanFollowExplorerPreviewRelease(false, false, 100, 120, popup, popup, monitor, monitor),
+                "The release must match the press input provenance");
+            Assert(!TaskbarMover.CanFollowExplorerPreviewRelease(false, true, 100, 120, popup, new IntPtr(11), monitor, monitor) &&
+                !TaskbarMover.CanFollowExplorerPreviewRelease(false, true, 100, 120, IntPtr.Zero, IntPtr.Zero, monitor, monitor),
+                "A different or missing popup cannot supply continuity");
+            Assert(!TaskbarMover.CanFollowExplorerPreviewRelease(false, true, 100, 120, popup, popup, monitor, new IntPtr(21)) &&
+                !TaskbarMover.CanFollowExplorerPreviewRelease(false, true, 100, 120, popup, popup, IntPtr.Zero, IntPtr.Zero),
+                "The release must stay on the same known monitor");
+
+            var pressed = new TaskbarMover.Point { X = -400, Y = 700 };
+            Assert(TaskbarMover.IsWithinExplorerPreviewReleaseRadius(pressed, new TaskbarMover.Point { X = -379, Y = 746 }, 96),
+                "The observed 21-by-46 pixel pointer movement fits the same-popup radius at 96 DPI");
+            Assert(TaskbarMover.IsWithinExplorerPreviewReleaseRadius(pressed, new TaskbarMover.Point { X = -346, Y = 762 }, 96),
+                "The observed 54-by-62 pixel pointer movement fits the same-popup radius");
+            Assert(TaskbarMover.IsWithinExplorerPreviewReleaseRadius(pressed, new TaskbarMover.Point { X = -354, Y = 768 }, 96),
+                "The observed 46-by-68 pixel pointer movement fits the same-popup radius");
+            Assert(TaskbarMover.IsWithinExplorerPreviewReleaseRadius(pressed, new TaskbarMover.Point { X = -355, Y = 751 }, 96),
+                "The observed 45-by-51 pixel pointer movement fits the same-popup radius");
+            Assert(TaskbarMover.IsWithinExplorerPreviewReleaseRadius(pressed, new TaskbarMover.Point { X = -496, Y = 700 }, 96) &&
+                !TaskbarMover.IsWithinExplorerPreviewReleaseRadius(pressed, new TaskbarMover.Point { X = -497, Y = 700 }, 96),
+                "The 96 DPI radius includes exactly 96 pixels and rejects 97 pixels");
+            Assert(!TaskbarMover.IsWithinExplorerPreviewReleaseRadius(pressed, new TaskbarMover.Point { X = -332, Y = 768 }, 96),
+                "A 68-by-68 pixel diagonal exceeds the circular radius even when each axis is below 96 pixels");
+            Assert(TaskbarMover.IsWithinExplorerPreviewReleaseRadius(pressed, new TaskbarMover.Point { X = -400, Y = 844 }, 144) &&
+                !TaskbarMover.IsWithinExplorerPreviewReleaseRadius(pressed, new TaskbarMover.Point { X = -400, Y = 845 }, 144),
+                "At 144 DPI the 96-logical-pixel radius is 144 physical pixels");
+            Assert(!TaskbarMover.IsWithinExplorerPreviewReleaseRadius(
+                new TaskbarMover.Point { X = Int32.MinValue, Y = Int32.MaxValue },
+                new TaskbarMover.Point { X = Int32.MaxValue, Y = Int32.MinValue }, 96),
+                "Extreme coordinates cannot wrap around into a small release distance");
+            Assert(!TaskbarMover.IsWithinExplorerPreviewReleaseRadius(
+                new TaskbarMover.Point { X = Int32.MinValue, Y = Int32.MaxValue },
+                new TaskbarMover.Point { X = Int32.MaxValue, Y = Int32.MinValue }, UInt32.MaxValue),
+                "An extreme DPI and large movement on both axes cannot overflow the radial calculation");
+        }
+
+        static PreviewTester.HoverSnapshot ThumbnailHit(IntPtr window, int left = 0, int popup = 10,
+            int revision = 4, uint owner = 111, uint thread = 222, long started = 333, int site = 11)
+        {
+            var frame = new PreviewTester.Frame { Popup = new IntPtr(popup), Generation = revision };
+            var match = new PreviewTester.Match {
+                Window = window, Owner = owner, Thread = thread, Started = started,
+                Card = new PreviewCard(new System.Windows.Rect(left, 0, 100, 100),
+                    new System.Windows.Rect(left + 10, 20, 80, 70), "Owned thumbnail",
+                    new ShellCards.PopupContext { Site = new IntPtr(site) })
+            };
+            return new PreviewTester.HoverSnapshot(frame, match);
+        }
+
+        static void MinimizedThumbnailLeftClickChecks()
+        {
+            var window = new IntPtr(20);
+            var sibling = new IntPtr(30);
+            var destination = new IntPtr(2);
+            var source = new IntPtr(1);
+            var card = ThumbnailHit(window);
+            var gesture = new TaskbarMover.Click {
+                Position = new TaskbarMover.Point { X = 10, Y = 20 }, PreviewDpi = 96,
+                MinimizedThumbnail = new NativeThumbnailLeftSelection(card, destination, 100)
+            };
+            Assert(TaskbarMover.InsideTrackedThumbnail(gesture, new TaskbarMover.Point { X = 65, Y = 30 }),
+                "Natural pointer drift can exceed the system drag threshold and still select the same thumbnail body");
+            Assert(!TaskbarMover.InsideTrackedThumbnail(gesture, new TaskbarMover.Point { X = 95, Y = 30 }),
+                "A pointer leaving the original body cancels even while it remains inside the card header or border");
+            Assert(!TaskbarMover.InsideTrackedThumbnail(gesture, new TaskbarMover.Point { X = 89, Y = 89 }),
+                "Large travel cancels even when the pointer is still in the original card body");
+            gesture.PreviewDpi = 144;
+            Assert(TaskbarMover.InsideTrackedThumbnail(gesture, new TaskbarMover.Point { X = 89, Y = 89 }),
+                "The same physical travel can stay within the logical click radius at higher DPI");
+
+            var click = new NativeThumbnailLeftSelection(card, destination, 100);
+            Assert(click.Observe(110, true, window, false, source) != NativeThumbnailLeftSelection.Decision.Move,
+                "A held click cannot dispatch, even when the card's window is already foreground");
+            Assert(click.Release(ThumbnailHit(window), destination, true, 120),
+                "Physical release on the same verified card commits the original click");
+            Assert(click.Observe(140, true, window, true, source) == NativeThumbnailLeftSelection.Decision.Wait,
+                "The first click remains pending when Explorer foregrounds its exact window before finishing its restore");
+            Assert(click.Observe(160, true, window, false, source) == NativeThumbnailLeftSelection.Decision.Move,
+                "The same click moves the exact remote window after Explorer finishes restoring it");
+            Assert(click.Observe(170, true, window, false, source) != NativeThumbnailLeftSelection.Decision.Move,
+                "Repeated polling cannot dispatch a second move for the completed click");
+
+            click = new NativeThumbnailLeftSelection(card, destination, 200);
+            Assert(click.Release(ThumbnailHit(window), destination, true, 220), "Proved release starts a separate first-click gesture");
+            Assert(click.Observe(240, true, sibling, false, source) == NativeThumbnailLeftSelection.Decision.Wait,
+                "A restored foreground sibling from the same taskbar group cannot be moved by the selected card");
+            Assert(click.Observe(250, true, window, false, source) == NativeThumbnailLeftSelection.Decision.Move,
+                "Explorer can finish the restore before the first controller poll without requiring another click");
+
+            var wrongHits = new[] { null, ThumbnailHit(sibling, left: 100), ThumbnailHit(sibling),
+                ThumbnailHit(window, left: 100), ThumbnailHit(window, popup: 12), ThumbnailHit(window, revision: 5),
+                ThumbnailHit(window, owner: 112), ThumbnailHit(window, thread: 223), ThumbnailHit(window, started: 334),
+                ThumbnailHit(window, site: 12) };
+            for (int i = 0; i < wrongHits.Length; i++) {
+                click = new NativeThumbnailLeftSelection(card, destination, 300);
+                Assert(!click.Release(wrongHits[i], destination, true, 320) &&
+                    click.Observe(340, true, window, false, source) != NativeThumbnailLeftSelection.Decision.Move,
+                    "Missing or changed card evidence cannot authorize the original window: " + i);
+            }
+            click = new NativeThumbnailLeftSelection(card, destination, 400);
+            Assert(!click.Release(card, destination, false, 420), "A modified or mismatched release cannot authorize the thumbnail");
+            click = new NativeThumbnailLeftSelection(card, destination, 400);
+            Assert(!click.Release(card, source, true, 420), "Release on another monitor cannot authorize movement");
+            click = new NativeThumbnailLeftSelection(card, destination, 400);
+            Assert(!click.Release(card, destination, true, 399), "A stale release preceding mouse-down cannot authorize movement");
+            click = new NativeThumbnailLeftSelection(card, destination, 400);
+            Assert(!click.Release(card, destination, true, 400 + TaskbarNativeSelection.GestureMilliseconds),
+                "A held press cannot authorize movement after the bounded gesture duration");
+
+            foreach (IntPtr invalidSource in new[] { destination, IntPtr.Zero }) {
+                click = new NativeThumbnailLeftSelection(card, destination, 500);
+                click.Release(card, destination, true, 520);
+                Assert(click.Observe(540, true, window, false, invalidSource) == NativeThumbnailLeftSelection.Decision.Cancel,
+                    "A local or unknown source monitor cannot authorize a cross-monitor move");
+            }
+            click = new NativeThumbnailLeftSelection(card, destination, 600);
+            click.Release(card, destination, true, 620);
+            Assert(click.Observe(640, false, window, false, source) == NativeThumbnailLeftSelection.Decision.Cancel &&
+                click.Observe(650, true, window, false, source) != NativeThumbnailLeftSelection.Decision.Move,
+                "A stale target identity cancels the click even if the handle becomes valid again");
+
+            click = new NativeThumbnailLeftSelection(card, destination, 700);
+            click.Release(card, destination, true, 720);
+            Assert(!click.Release(card, destination, true, 1100), "Duplicate mouse-up cannot renew the selection deadline");
+            Assert(click.Observe(1719, true, window, true, source) == NativeThumbnailLeftSelection.Decision.Wait &&
+                click.Observe(1721, true, window, false, source) == NativeThumbnailLeftSelection.Decision.Cancel &&
+                click.Observe(1730, true, window, false, source) == NativeThumbnailLeftSelection.Decision.Cancel,
+                "A restore after one second expires permanently despite another release or foreground poll");
+
+            foreach (uint delay in new uint[] { 499, 500, 501, 600, 999, 1000 }) {
+                click = new NativeThumbnailLeftSelection(card, destination, 100);
+                click.Release(card, destination, true, 120, 7);
+                click.ForegroundChanged(sibling, IntPtr.Zero, 119);
+                click.ForegroundChanged(card.Popup, sibling, 125);
+                click.ForegroundChanged(sibling, sibling, 130);
+                click.ForegroundChanged(window, sibling, 135);
+                Assert(click.Observe(140, true, window, true, source, 7) == NativeThumbnailLeftSelection.Decision.Wait &&
+                    click.Observe(120 + delay, true, window, false, source, 7) == NativeThumbnailLeftSelection.Decision.Move &&
+                    click.Observe(121 + delay, true, window, false, source, 7) == NativeThumbnailLeftSelection.Decision.Cancel,
+                    "Exact thumbnail moves once after restore at " + delay + " ms, including when focus arrived first");
+            }
+            click = new NativeThumbnailLeftSelection(card, destination, 100);
+            click.Release(card, destination, true, 120, 7);
+            Assert(click.Observe(720, true, sibling, false, source, 8) == NativeThumbnailLeftSelection.Decision.Cancel &&
+                click.Observe(730, true, window, false, source, 8) == NativeThumbnailLeftSelection.Decision.Cancel,
+                "Another keyboard or pointer action while Explorer restores cancels the original click permanently");
+            click = new NativeThumbnailLeftSelection(card, destination, 100);
+            click.Release(card, destination, true, 120, 7);
+            click.ForegroundChanged(sibling, card.Popup, 710);
+            Assert(click.Observe(720, true, window, false, source, 7) == NativeThumbnailLeftSelection.Decision.Cancel,
+                "A different activation after release prevents moving the old target even if it regains focus later");
+            click = new NativeThumbnailLeftSelection(card, destination, 100);
+            Assert(!click.Release(card, destination, true, 120, -1),
+                "A detached native reader cannot establish a release input version");
+
+            click = new NativeThumbnailLeftSelection(card, destination, UInt32.MaxValue - 15);
+            Assert(click.Release(card, destination, true, 2) &&
+                click.Observe(4, true, window, true, source) == NativeThumbnailLeftSelection.Decision.Wait &&
+                click.Observe(25, true, window, false, source) == NativeThumbnailLeftSelection.Decision.Move,
+                "The first-click restore survives wraparound of the native input clock");
+        }
+
         static void NativePreviewChecks()
         {
             var popup = new IntPtr(10); var left = new IntPtr(20); var right = new IntPtr(30);
@@ -2544,6 +3048,67 @@ namespace TaskbarSelect
             sequence = new NativePreviewSelection(popup, 100);
             sequence.Release(101); sequence.Observe(popup, 116); sequence.Observe(left, 120);
             Assert(sequence.WindowAt(130) == left, "Fast clicks tolerate Explorer processing mouse-up after its input timestamp");
+
+            sequence = new NativePreviewSelection(popup, 100, popup);
+            sequence.Observe(left, 110);
+            Assert(sequence.WindowAt(120) == IntPtr.Zero, "An already-foreground popup still requires mouse-up");
+            sequence.Release(90); sequence.Observe(left, 130);
+            Assert(sequence.WindowAt(140) == IntPtr.Zero, "Mouse-up from before a warm preview click cannot arm selection");
+            sequence.Release(240); sequence.Observe(left, 200);
+            Assert(sequence.WindowAt(250) == IntPtr.Zero, "Warm preview proof still ignores activation timestamped before mouse-up");
+            sequence.Observe(left, 256);
+            Assert(sequence.WindowAt(270) == left, "The exact foreground popup at mouse-down proves selection without a repeated popup activation");
+            sequence.Release(730);
+            Assert(sequence.WindowAt(741) == IntPtr.Zero, "A second release cannot extend the warm preview selection deadline");
+
+            sequence = new NativePreviewSelection(popup, 100, right);
+            sequence.Release(240); sequence.Observe(left, 256);
+            Assert(sequence.WindowAt(270) == IntPtr.Zero, "Another foreground window cannot prove this preview at mouse-down");
+            sequence = new NativePreviewSelection(popup, 100, popup);
+            sequence.Release(240); sequence.Observe(left, 256); sequence.Observe(right, 266);
+            Assert(sequence.WindowAt(270) == IntPtr.Zero, "A warm preview still rejects conflicting foreground activations");
+            sequence = new NativePreviewSelection(IntPtr.Zero, 100, IntPtr.Zero);
+            sequence.Release(240); sequence.Observe(left, 256);
+            Assert(sequence.WindowAt(270) == IntPtr.Zero, "A missing popup and missing foreground cannot prove a preview by equality");
+
+            sequence = new NativePreviewSelection(popup, 100, popup);
+            sequence.Release(100); sequence.Observe(left, 100); sequence.Observe(popup, 116);
+            sequence.Observe(right, 99);
+            Assert(sequence.WindowAt(346) == left,
+                "Explorer can repeat the already-foreground popup after a same-tick release and window activation");
+            sequence.Observe(right, 350);
+            Assert(sequence.WindowAt(351) == IntPtr.Zero,
+                "A second fresh app window remains ambiguous after the repeated warm popup event");
+            sequence = new NativePreviewSelection(popup, 100);
+            sequence.Observe(popup, 100); sequence.Release(100); sequence.Observe(left, 100); sequence.Observe(popup, 116);
+            Assert(sequence.WindowAt(346) == IntPtr.Zero,
+                "Popup reactivation remains ambiguous without exact foreground-at-press proof");
+
+            sequence = new NativePreviewSelection(popup, 100);
+            sequence.Release(120, true);
+            sequence.Observe(left, 120); sequence.Observe(popup, 136);
+            Assert(sequence.WindowAt(150) == left,
+                "A proved same-popup release can identify a fresh app activation without a prior popup foreground event");
+            sequence.Observe(right, 155);
+            Assert(sequence.WindowAt(160) == IntPtr.Zero,
+                "A second fresh app activation conflicts after a proved same-popup release");
+
+            sequence = new NativePreviewSelection(popup, 100);
+            sequence.Observe(left, 110); sequence.Release(120, true);
+            sequence.Observe(left, 119); sequence.Observe(popup, 136);
+            Assert(sequence.WindowAt(150) == IntPtr.Zero,
+                "A proved same-popup release cannot use an app activation from before mouse-up");
+            sequence.Observe(left, 151);
+            Assert(sequence.WindowAt(152) == left, "A proved popup release becomes actionable after a fresh app activation");
+
+            sequence = new NativePreviewSelection(IntPtr.Zero, 100);
+            sequence.Release(120, true); sequence.Observe(left, 122);
+            Assert(sequence.WindowAt(150) == IntPtr.Zero, "Release cannot provide context for a missing preview handle");
+
+            sequence = new NativePreviewSelection(popup, 100);
+            sequence.Observe(popup, 99); sequence.Release(120, false); sequence.Observe(left, 122);
+            Assert(sequence.WindowAt(150) == IntPtr.Zero,
+                "An unproved release and stale popup activation cannot provide native selection context");
 
             var first = new TaskbarTargets.WindowIdentity { Window = left, Process = 1 };
             var second = new TaskbarTargets.WindowIdentity { Window = right, Process = 2 };
@@ -3197,6 +3762,9 @@ namespace TaskbarSelect
                 ShortcutChecks();
                 ReviewPolicyChecks();
                 PreviewTreeChecks();
+                GroupedButtonChecks();
+                PreviewReleaseChecks();
+                ExplorerPreviewReleaseChecks();
                 NativePreviewChecks();
                 var clickTime = DateTime.UtcNow;
                 Assert(!TaskbarMover.ClickHasSettled(DateTime.MinValue, clickTime), "Held taskbar clicks cannot move windows before Explorer handles release");
@@ -3389,12 +3957,12 @@ namespace TaskbarSelect
                 var smallWork = new Native.Rect { Left = 2560, Top = -100, Right = 4480, Bottom = 932 };
                 var centered = new Native.Rect { Left = 800, Top = 348, Right = 1760, Bottom = 1044 };
                 var relative = TaskbarMover.MapRelativeToWorkArea(centered, largeWork, smallWork);
-                Assert(relative.Left == 3160 && relative.Top == 158 && relative.Right == 3880 && relative.Bottom == 674,
+                Assert(AreaPolicy.Equal(relative, PlacementRect(3162, 156, 716, 519)),
                     "Relative mapping scales and centers a window from 2560x1392 to 1920x1032 usable area");
-                Assert(AreaPolicy.Equal(TaskbarMover.MapRelativeToWorkArea(relative, smallWork, largeWork), centered),
-                    "Reverse relative mapping rounds this centered window back to its original bounds");
+                Assert(AreaPolicy.Equal(TaskbarMover.MapRelativeToWorkArea(relative, smallWork, largeWork), PlacementRect(800, 347, 960, 696)),
+                    "Reverse mapping preserves the original dimensions with a one-pixel rounding difference in position");
                 var offset = TaskbarMover.MapRelativeToWorkArea(new Native.Rect { Left = 400, Top = 100, Right = 1680, Bottom = 796 }, largeWork, smallWork);
-                Assert(offset.Left == 2860 && offset.Right - offset.Left == 960,
+                Assert(offset.Left == 2862 && offset.Right - offset.Left == 954,
                     "Relative position uses original source width, not the scaled width");
                 var sameWork = new Native.Rect { Left = -2560, Top = -100, Right = 0, Bottom = 1292 };
                 var sameWindow = new Native.Rect { Left = -2200, Top = 100, Right = -1300, Bottom = 700 };
@@ -3402,7 +3970,8 @@ namespace TaskbarSelect
                 Assert(same.Left == 360 && same.Top == 200 && same.Right == 1260 && same.Bottom == 800,
                     "Same-size usable areas preserve pixel size and relative placement across negative origins");
                 relative = TaskbarMover.MapRelativeToWorkArea(new Native.Rect { Left = -200, Top = -100, Right = 3000, Bottom = 1500 }, largeWork, smallWork);
-                Assert(AreaPolicy.Equal(relative, smallWork), "Relative mapping clamps an oversized offscreen window to the target work area");
+                Assert(AreaPolicy.Equal(relative, PlacementRect(2560, -100, 1920, 960)),
+                    "Relative mapping fits an oversized offscreen window without changing its shape");
                 relative = TaskbarMover.MapRelativeToWorkArea(new Native.Rect { Left = 0, Top = 0, Right = 0, Bottom = 0 },
                     new Native.Rect(), smallWork);
                 Assert(relative.Right > relative.Left && relative.Bottom > relative.Top && relative.Left >= smallWork.Left &&
@@ -3410,7 +3979,7 @@ namespace TaskbarSelect
                     "Zero-size source and window avoid division by zero and remain on the target");
                 relative = TaskbarMover.MapRelativeToWorkArea(new Native.Rect { Left = Int32.MinValue, Top = -100, Right = Int32.MaxValue, Bottom = 100 },
                     new Native.Rect { Left = Int32.MinValue, Top = -100, Right = Int32.MaxValue, Bottom = 100 }, smallWork);
-                Assert(AreaPolicy.Equal(relative, smallWork), "Extreme source coordinates avoid integer overflow");
+                Assert(AreaPolicy.Equal(relative, PlacementRect(2560, -100, 1920, 1)), "Extreme source coordinates avoid integer overflow");
                 var roundtrip = new System.Web.Script.Serialization.JavaScriptSerializer().Deserialize<AreaRecord>(new System.Web.Script.Serialization.JavaScriptSerializer().Serialize(record));
                 Assert(AreaPolicy.Equal(roundtrip.Original, record.Original), "Recovery journal round trip");
                 display.Identity = record.Identity; info.Work = record.Applied;

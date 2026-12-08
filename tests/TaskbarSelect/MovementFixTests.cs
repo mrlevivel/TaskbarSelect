@@ -97,11 +97,44 @@ namespace TaskbarSelect
             }
         }
 
-        sealed class QuietForm : Form
+        class QuietForm : Form
         {
             protected override bool ShowWithoutActivation { get { return true; } }
             protected override CreateParams CreateParams
             { get { var parameters = base.CreateParams; parameters.ExStyle |= 0x08000000; return parameters; } }
+        }
+        sealed class OrdinaryMoveFixture : QuietForm
+        {
+            [StructLayout(LayoutKind.Sequential)]
+            struct WindowPosition
+            {
+                internal IntPtr Window, InsertAfter;
+                internal int X, Y, Width, Height;
+                internal uint Flags;
+            }
+
+            internal Func<Rectangle?> ConstrainPosition;
+
+            protected override void WndProc(ref Message message)
+            {
+                if (ConstrainPosition != null && message.Msg == 0x0046 && message.LParam != IntPtr.Zero) {
+                    var position = (WindowPosition)Marshal.PtrToStructure(message.LParam, typeof(WindowPosition));
+                    if ((position.Flags & 0x2) == 0) {
+                        var bounds = ConstrainPosition();
+                        if (bounds.HasValue) {
+                            if (bounds.Value.IsEmpty) position.Flags |= 0x3;
+                            else {
+                                position.X = bounds.Value.X;
+                                position.Y = bounds.Value.Y;
+                                position.Width = bounds.Value.Width;
+                                position.Height = bounds.Value.Height;
+                            }
+                            Marshal.StructureToPtr(position, message.LParam, false);
+                        }
+                    }
+                }
+                base.WndProc(ref message);
+            }
         }
         sealed class Monitor { internal IntPtr Handle; internal Native.MonitorInfo Info; }
         [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
@@ -111,9 +144,7 @@ namespace TaskbarSelect
         [DllImport("user32.dll", EntryPoint = "SetWindowLongW")] static extern int SetWindowLong(IntPtr window, int index, int value);
         [DllImport("user32.dll")] static extern bool SetWindowPos(IntPtr window, IntPtr after, int x, int y, int width, int height, uint flags);
 
-        // Native preparation and reads touch only a nonactivating owned window.
-        // Every attempted movement/focus boundary below is injected per mover.
-        internal static void RunOwned(Action<bool, string> check)
+        static List<Monitor> ReadMonitors()
         {
             var monitors = new List<Monitor>();
             Native.EnumDisplayMonitors(IntPtr.Zero, IntPtr.Zero, delegate(IntPtr handle, IntPtr dc, ref Native.Rect rect, IntPtr data) {
@@ -121,6 +152,90 @@ namespace TaskbarSelect
                 if (Native.GetMonitorInfo(handle, ref info)) monitors.Add(new Monitor { Handle = handle, Info = info });
                 return true;
             }, IntPtr.Zero);
+            return monitors;
+        }
+
+        internal static void RunOrdinaryMoveReadback(Action<bool, string> check)
+        {
+            var monitors = ReadMonitors();
+            if (monitors.Count < 2) { Console.WriteLine("SKIP: ordinary move readback fixture needs two monitors."); return; }
+            var source = monitors[0]; var target = monitors[1];
+            var foreground = GetForegroundWindow();
+            IntPtr simulatedForeground = IntPtr.Zero;
+            using (var window = new OrdinaryMoveFixture { Text = "Owned ordinary click move fixture", ShowInTaskbar = false,
+                Opacity = 0, StartPosition = FormStartPosition.Manual,
+                Bounds = new Rectangle(source.Info.Work.Left + 80, source.Info.Work.Top + 80, 300, 200) })
+            using (var mover = new TaskbarMover(new TaskbarTargets(), delegate { throw new InvalidOperationException("Input replay forbidden"); },
+                delegate { return simulatedForeground; }, false)) {
+                window.Show(); Native.ShowWindowAsync(window.Handle, 8); Application.DoEvents();
+                simulatedForeground = window.Handle;
+                mover.Enabled = true;
+                mover.MoveApi.Modifiers = delegate { return 0; };
+                int requests = 0, focuses = 0;
+                var nativePosition = mover.MoveApi.Position;
+                mover.MoveApi.Position = delegate(IntPtr handle, IntPtr after, int x, int y, int width, int height, uint flags) {
+                    requests++;
+                    return nativePosition(handle, after, x, y, width, height, flags);
+                };
+                mover.MoveApi.Focus = delegate { focuses++; return true; };
+                Native.Rect original, actual;
+                check(Native.GetWindowRect(window.Handle, out original), "The owned window starts with readable native bounds");
+                check(mover.MoveToMonitor(window.Handle, source.Handle) && !mover.MoveToMonitor(window.Handle, IntPtr.Zero) &&
+                    requests == 0 && focuses == 0 && !mover.CanUndo, "Same display and missing destination do not make a native move");
+                bool heldDuringPosition = false;
+                var countPosition = mover.MoveApi.Position;
+                mover.MoveApi.Position = delegate(IntPtr handle, IntPtr after, int x, int y, int width, int height, uint flags) {
+                    heldDuringPosition = mover.HoldFocusForTaskbarMove(handle);
+                    return countPosition(handle, after, x, y, width, height, flags);
+                };
+                check(mover.MoveFromTaskbar(window.Handle, target.Handle) && heldDuringPosition && requests == 1 && focuses == 0 &&
+                    Native.MonitorFromWindow(window.Handle, 2) == target.Handle && !mover.HoldFocusForTaskbarMove(window.Handle),
+                    "A normal taskbar handoff holds the frame for one native position and skips reactivating the already focused window");
+                mover.MoveApi.Position = countPosition;
+                check(mover.Undo() && !mover.CanUndo, "The taskbar focus handoff preserves Undo");
+                simulatedForeground = IntPtr.Zero;
+                requests = focuses = 0;
+                check(mover.MoveFromTaskbar(window.Handle, target.Handle) && requests == 1 && focuses == 1,
+                    "A taskbar move still requests focus when Windows has not activated its target");
+                simulatedForeground = window.Handle;
+                check(mover.Undo() && !mover.CanUndo, "The move that still requested activation is also undoable");
+                foreach (bool relative in new[] { false, true }) {
+                    mover.ScaleWindowSizeToMonitor = relative;
+                    requests = focuses = 0;
+                    int refusals = 0;
+                    window.ConstrainPosition = delegate { return refusals++ == 0 ? (Rectangle?)Rectangle.Empty : null; };
+                    check(mover.MoveToMonitor(window.Handle, target.Handle) &&
+                        Native.MonitorFromWindow(window.Handle, 2) == target.Handle && requests == 2 && focuses == 1 && mover.CanUndo,
+                        "An accepted first no-op retries once and reaches the destination on the original click path");
+                    window.ConstrainPosition = null;
+                    check(mover.Undo() && !mover.CanUndo && Native.GetWindowRect(window.Handle, out actual) && AreaPolicy.Equal(original, actual),
+                        "One Undo returns the successful retry to its exact prior bounds without duplicate history");
+
+                    requests = focuses = 0;
+                    window.ConstrainPosition = delegate { return Rectangle.Empty; };
+                    check(!mover.MoveToMonitor(window.Handle, target.Handle) && requests == 2 && focuses == 0 && !mover.CanUndo &&
+                        Native.GetWindowRect(window.Handle, out actual) && AreaPolicy.Equal(original, actual),
+                        "Two accepted no-ops report failure with no focus request or phantom Undo history");
+
+                    requests = focuses = 0;
+                    var partial = new Rectangle(original.Left + 20, original.Top, original.Right - original.Left, original.Bottom - original.Top);
+                    window.ConstrainPosition = delegate { return partial; };
+                    check(!mover.MoveToMonitor(window.Handle, target.Handle) && requests == 1 && focuses == 0 && mover.CanUndo &&
+                        Native.MonitorFromWindow(window.Handle, 2) == source.Handle && Native.GetWindowRect(window.Handle, out actual) &&
+                        actual.Left == partial.Left, "An off-target partial mutation does not retry or focus and remains undoable");
+                    window.ConstrainPosition = null;
+                    check(mover.Undo() && !mover.CanUndo && Native.GetWindowRect(window.Handle, out actual) && AreaPolicy.Equal(original, actual),
+                        "Undo recovers the partially moved window once");
+                }
+                check(GetForegroundWindow() == foreground, "The owned move fixture leaves actual desktop focus unchanged");
+            }
+        }
+
+        // Native preparation and reads touch only a nonactivating owned window.
+        // Every attempted movement/focus boundary below is injected per mover.
+        internal static void RunOwned(Action<bool, string> check)
+        {
+            var monitors = ReadMonitors();
             if (monitors.Count < 2) { Console.WriteLine("SKIP: fullscreen admission fixtures require two monitors."); return; }
             var source = monitors[0]; var target = monitors[1]; IntPtr foreground = GetForegroundWindow();
             using (var window = new QuietForm { Text = "Owned fullscreen admission regression", Opacity = 0, ShowInTaskbar = true,

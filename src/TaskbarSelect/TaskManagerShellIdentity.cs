@@ -77,10 +77,10 @@ namespace TaskbarSelect
                 String.Equals(NativeProcessIdentity.Path(process), expectedPath, StringComparison.OrdinalIgnoreCase) &&
                 Native.GetWindowThreadProcessId(window, out actual) != 0 && actual == process && NativeProcessIdentity.Started(process) == started;
         }
-        internal static bool ReadTaskbar(IntPtr taskbar, out uint process, out long started)
+        internal static bool ReadTaskbar(IntPtr taskbar, out uint process, out long started, bool requireVisible = true)
         {
             process = 0; started = 0;
-            if (taskbar == IntPtr.Zero || !Native.IsWindowVisible(taskbar) || GetAncestor(taskbar, 2) != taskbar) return false;
+            if (taskbar == IntPtr.Zero || (requireVisible && !Native.IsWindowVisible(taskbar)) || GetAncestor(taskbar, 2) != taskbar) return false;
             var name = new StringBuilder(128);
             GetClassName(taskbar, name, name.Capacity);
             if (name.ToString() != "Shell_TrayWnd" && name.ToString() != "Shell_SecondaryTrayWnd") return false;

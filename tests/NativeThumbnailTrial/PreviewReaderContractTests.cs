@@ -1,0 +1,195 @@
+using System;
+using System.Reflection;
+using System.Runtime.InteropServices;
+using System.Runtime.Serialization;
+using System.Windows;
+
+internal static class PreviewReaderContractTests
+{
+    static PreviewTester.Match Card(int left, int hwnd, IntPtr inputSite = default(IntPtr), bool canInvoke = true)
+    {
+        return new PreviewTester.Match
+        {
+            Window = new IntPtr(hwnd), Owner = 123, Thread = 456,
+            Card = new PreviewCard(new Rect(left, 0, 100, 100),
+                new Rect(left + 10, 20, 80, 70), "Example", new ShellCards.PopupContext { Site = inputSite }, canInvoke)
+        };
+    }
+
+    static PreviewTester.Match At(PreviewTester.Frame frame, int x, int y, bool requireInvoke = false)
+    {
+        return PreviewTester.Pick(frame, new NativeTaskbar.Pixel { X = x, Y = y }, requireInvoke);
+    }
+
+    static void Require(bool condition, string message)
+    {
+        if (!condition) throw new InvalidOperationException(message);
+    }
+
+    [UnmanagedFunctionPointer(CallingConvention.Winapi)]
+    delegate IntPtr WindowProcedure(IntPtr window, uint message, IntPtr wParam, IntPtr lParam);
+
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    struct WindowClass
+    {
+        internal uint Style;
+        internal WindowProcedure Procedure;
+        internal int ClassExtra, WindowExtra;
+        internal IntPtr Instance, Icon, Cursor, Background;
+        internal string MenuName, ClassName;
+    }
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode)]
+    static extern IntPtr GetModuleHandle(string name);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    static extern ushort RegisterClass(ref WindowClass windowClass);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    static extern bool UnregisterClass(string name, IntPtr instance);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    static extern IntPtr CreateWindowEx(uint extendedStyle, string className, string name, uint style,
+        int x, int y, int width, int height, IntPtr parent, IntPtr menu, IntPtr instance, IntPtr parameter);
+    [DllImport("user32.dll")]
+    static extern bool DestroyWindow(IntPtr window);
+    [DllImport("user32.dll")]
+    static extern IntPtr SetParent(IntPtr window, IntPtr parent);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    static extern IntPtr DefWindowProc(IntPtr window, uint message, IntPtr wParam, IntPtr lParam);
+
+    static void VerifyInputSiteTransition()
+    {
+        const string popupClass = "XamlExplorerHostIslandWindow";
+        const uint popupStyle = 0x80000000, childStyle = 0x40000000;
+        const BindingFlags privateInstance = BindingFlags.NonPublic | BindingFlags.Instance;
+        var instance = GetModuleHandle(null);
+        var windowClass = new WindowClass { Procedure = DefWindowProc, Instance = instance, ClassName = popupClass };
+        Require(RegisterClass(ref windowClass) != 0, "Register the hidden popup fixture");
+        IntPtr popup = IntPtr.Zero, unrelated = IntPtr.Zero;
+        try
+        {
+            popup = CreateWindowEx(0, popupClass, null, popupStyle, 0, 0, 20, 20,
+                IntPtr.Zero, IntPtr.Zero, instance, IntPtr.Zero);
+            unrelated = CreateWindowEx(0, popupClass, null, popupStyle, 0, 0, 20, 20,
+                IntPtr.Zero, IntPtr.Zero, instance, IntPtr.Zero);
+            var site = CreateWindowEx(0, "Static", null, childStyle, 0, 0, 10, 10,
+                popup, IntPtr.Zero, instance, IntPtr.Zero);
+            var differentSite = CreateWindowEx(0, "Static", null, childStyle, 0, 0, 10, 10,
+                popup, IntPtr.Zero, instance, IntPtr.Zero);
+            Require(popup != IntPtr.Zero && unrelated != IntPtr.Zero && site != IntPtr.Zero &&
+                differentSite != IntPtr.Zero, "Create the hidden same-process popup and InputSite fixtures");
+
+            var frame = new PreviewTester.Frame { Popup = popup };
+            var hover = new PreviewTester.HoverSnapshot(frame, Card(0, 101, site));
+            var request = new PreviewTester.FocusRequest(hover, new IntPtr(5), 1, 0, popup);
+            Require(request.Hover.InputSite == site, "Focus request must retain the InputSite of the chosen card");
+
+            // Seed the captured gesture without starting hooks or inspecting the real taskbar.
+            var testerType = typeof(PreviewTester);
+            var tester = (PreviewTester)FormatterServices.GetUninitializedObject(testerType);
+            testerType.GetField("shell", privateInstance).SetValue(tester, NativeTaskbar.Owner(popup));
+            var pressType = testerType.GetNestedType("Press", BindingFlags.NonPublic);
+            var press = Activator.CreateInstance(pressType, true);
+            pressType.GetField("Request").SetValue(press, request);
+            testerType.GetField("active", privateInstance).SetValue(tester, press);
+
+            Require(!tester.IsShellFocusTransition(request, site), "InputSite cannot authorize a transition before dispatch");
+            request.CardDispatching = true;
+            Require(tester.IsShellFocusTransition(request, site), "Exact captured popup descendant is an allowed transition");
+            Require(!tester.IsShellFocusTransition(request, differentSite), "Another child of the same popup is rejected");
+            Require(!tester.IsShellFocusTransition(request, unrelated), "An unrelated window of the same process and class is rejected");
+            Require(SetParent(site, unrelated) == popup, "Move the InputSite to the other hidden popup");
+            Require(!tester.IsShellFocusTransition(request, site), "The exact InputSite must still belong to its captured popup");
+            Require(SetParent(site, popup) == unrelated, "Return the InputSite to its original hidden popup");
+            Require(DestroyWindow(popup), "Destroy the hidden popup and its children");
+            popup = IntPtr.Zero;
+            Require(!tester.IsShellFocusTransition(request, site), "A stale captured InputSite is rejected");
+        }
+        finally
+        {
+            if (popup != IntPtr.Zero) DestroyWindow(popup);
+            if (unrelated != IntPtr.Zero) DestroyWindow(unrelated);
+            UnregisterClass(popupClass, instance);
+            GC.KeepAlive(windowClass.Procedure);
+        }
+    }
+
+    static void VerifyRightClickEligibility()
+    {
+        var match = Card(0, 101);
+        var rules = new TaskbarSelect.AppRule[0];
+        Func<string, bool> excluded = key => TaskbarSelect.AppCatalog.Matches(rules, key);
+        Require(!PreviewTester.EligibleForIntegration(null, excluded, false), "An unmatched card must leave right-click to Windows");
+        Require(!PreviewTester.EligibleForIntegration(match, excluded, false), "A matched HWND without an app identity must leave right-click to Windows");
+        match.AppKey = "exe:Example.exe";
+        Require(PreviewTester.EligibleForIntegration(match, excluded, false), "A freshly identified, nonexcluded card is eligible on its first frame");
+
+        rules = new[] { new TaskbarSelect.AppRule { Key = "EXE:example.exe" } };
+        Require(!PreviewTester.EligibleForIntegration(match, excluded, false), "A changed exclusion must apply even to a cached card");
+        rules = new TaskbarSelect.AppRule[0];
+        match.RequiresAdministrator = true;
+        Require(!PreviewTester.EligibleForIntegration(match, excluded, true), "An administrator-owned card must leave right-click to Windows");
+        Require(PreviewTester.EligibleForIntegration(match, excluded, false), "With administrator support off, retain the native focus path for elevation");
+    }
+
+    static void VerifyCandidateProcessLifetime()
+    {
+        const string caption = "Native thumbnail process lifetime fixture";
+        const uint popupStyle = 0x80000000;
+        var window = CreateWindowEx(0, "Static", caption, popupStyle, 0, 0, 20, 20,
+            IntPtr.Zero, IntPtr.Zero, GetModuleHandle(null), IntPtr.Zero);
+        Require(window != IntPtr.Zero, "Create the hidden process lifetime fixture");
+        try
+        {
+            // A hidden window supplies a real HWND and process lifetime without querying the virtual desktop.
+            var readIdentity = typeof(WindowCatalog).GetMethod("ReadIdentity", BindingFlags.NonPublic | BindingFlags.Static);
+            var candidate = (WindowCatalog.Candidate)readIdentity.Invoke(null, new object[] { window, caption, null });
+            var owner = NativeTaskbar.Owner(window);
+            var started = TaskbarSelect.NativeProcessIdentity.Started(owner);
+            Require(candidate.Process == owner && started > 0, "Read the fixture's real process identity");
+            Require(candidate.Started == started,
+                "Native thumbnail matching and focus validation must agree on the same process creation timestamp");
+        }
+        finally { DestroyWindow(window); }
+    }
+
+    internal static void Main()
+    {
+        var first = Card(0, 101);
+        var second = Card(100, 102);
+        var frame = new PreviewTester.Frame
+        {
+            Popup = new IntPtr(3), Bounds = new Rect(0, 0, 200, 100),
+            Generation = 7, Items = new[] { first, second }
+        };
+        Require(At(frame, 10, 20) == first, "First interior point must select the first card");
+        Require(At(frame, 110, 20) == second, "Entering the next body must select its own HWND");
+        Require(At(frame, 110, 19) == null, "The card header cannot select a target");
+        Require(At(frame, 90, 20) == null, "The body right edge is outside its hit region");
+        Require(At(frame, 200, 20) == null, "Leaving the popup clears the match");
+
+        frame.Items = new[] { first, Card(40, 103) };
+        Require(At(frame, 51, 20) == null, "An overlapping native card is ambiguous");
+        frame.Items = new[] { Card(0, 0) };
+        Require(At(frame, 10, 20) == null, "An unresolved card cannot select a target");
+        var hoverOnly = Card(0, 103, canInvoke: false);
+        frame.Items = new[] { hoverOnly, second };
+        Require(At(frame, 10, 20) == hoverOnly && At(frame, 10, 20, true) == null,
+            "A uniquely identified window without an Invoke pattern is hoverable and leaves right-click to Windows");
+        Require(At(frame, 110, 20, true) == second, "The independent invokable card retains right-click");
+        frame.Items = new[] { Card(0, 0), second, Card(200, 0) };
+        frame.Bounds = new Rect(0, 0, 300, 100);
+        Require(At(frame, 10, 20) == null && At(frame, 210, 20, true) == null && At(frame, 110, 20, true) == second,
+            "Unresolved neighbors retain their geometry while the unique middle card can focus");
+
+        var hover = new PreviewTester.HoverSnapshot(frame, second);
+        var focus = new PreviewTester.FocusRequest(hover, new IntPtr(5), 2, 9);
+        Require(focus.Window == second.Window && focus.Owner == 123 && focus.Popup == frame.Popup &&
+            focus.Body == second.Card.Body && focus.Outer == second.Card.Outer && focus.Revision == 7,
+            "The handoff must preserve the exact native card identity and geometry");
+        Require(focus.Sequence == 2 && focus.InteractionVersion == 9 && focus.OriginalForeground == new IntPtr(5),
+            "The handoff must preserve distinct click and cancellation sequences");
+        VerifyRightClickEligibility();
+        VerifyCandidateProcessLifetime();
+        VerifyInputSiteTransition();
+        Console.WriteLine("Native thumbnail reader contract checks passed.");
+    }
+}

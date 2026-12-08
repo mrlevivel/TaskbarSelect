@@ -4,9 +4,9 @@
 
 Choose which monitors show a Windows taskbar, move windows by clicking their taskbar icons on another screen, and use **Ghost Bar** where the taskbar is hidden.
 
-**Beta 21 · Windows 11 x64 · Unsigned downloads**
+**Beta 22 · Windows 11 x64 · Unsigned downloads**
 
-[Download Setup](https://github.com/mrlevivel/TaskbarSelect/releases/download/v1.0.0-beta.21/TaskbarSelect-1.0.0-beta.21-Setup.exe) · [Releases and checksums](https://github.com/mrlevivel/TaskbarSelect/releases) · [Watch the demo](#see-it-in-action) · [User guide](docs/USER_GUIDE.md)
+[Download Setup](https://github.com/mrlevivel/TaskbarSelect/releases/download/v1.0.0-beta.22/TaskbarSelect-1.0.0-beta.22-Setup.exe) · [Releases and checksums](https://github.com/mrlevivel/TaskbarSelect/releases) · [Watch the demo](#see-it-in-action) · [User guide](docs/USER_GUIDE.md)
 
 ![Taskbar Select beta 18 display controls with neutral example monitors](docs/images/displays-beta18.png)
 
@@ -16,6 +16,7 @@ Choose which monitors show a Windows taskbar, move windows by clicking their tas
 
 - **Choose your taskbars.** Hide selected secondary taskbars and keep the main one visible.
 - **Bring a window here.** Click its taskbar icon on another monitor to move it there, with relative sizing and Undo.
+- **Find a window before moving it.** Hover over its thumbnail to see it on its current monitor. Right-click to work with it there, or left-click to bring it over.
 - **Reach apps with Ghost Bar.** Hover near a hidden taskbar's bottom-center edge to find open windows or search for an app on the display you last focused.
 - **Work from the keyboard.** Move, minimize, pin, focus and arrange windows. Undo also restores shortcut minimizes; a lit corner identifies a pinned window.
 - **Make it yours.** Choose accent colors, focus-frame styles and optional lighting. Pause movement or restore the taskbars whenever you need to.
@@ -28,7 +29,7 @@ The beta 18 overview shows taskbar moves, Ghost Bar, shortcuts, search, layouts 
 
 ## Install and get started
 
-1. Download **Setup** and **SHA256SUMS.txt** from the [beta 21 release](https://github.com/mrlevivel/TaskbarSelect/releases/tag/v1.0.0-beta.21), and compare the installer's SHA-256 with its checksum entry. Run Setup, then open Taskbar Select from Start.
+1. Download **Setup** and **SHA256SUMS.txt** from the [beta 22 release](https://github.com/mrlevivel/TaskbarSelect/releases/tag/v1.0.0-beta.22), and compare the installer's SHA-256 with its checksum entry. Run Setup, then open Taskbar Select from Start.
 2. In Windows **Settings > Personalization > Taskbar > Taskbar behaviors**, enable **Show my taskbar on all displays**.
 3. In Taskbar Select, use **Identify**, select a secondary display and turn **Show taskbar** Off to hide it. Enable **Ghost Bar** there if you want an app switcher at the bottom edge.
 4. Enable **Bring windows to the taskbar I use** to move windows by clicking their icons on another monitor's taskbar.
@@ -67,7 +68,7 @@ These are cropped previews of real controls with neutral demo data. They do not 
 - Mixed scaling, stacked or disconnected displays, prolonged lock/wake, different-account Windows approval and protected apps have limited physical coverage. An app can refuse an operation even with administrator support.
 - Rocket League worked in **Borderless**; exclusive **Fullscreen** resisted monitor moves.
 
-Read the [release notes](https://github.com/mrlevivel/TaskbarSelect/releases/tag/v1.0.0-beta.21) and [testing scope](TESTING.md) for the qualified download's results and limits.
+Read the [release notes](https://github.com/mrlevivel/TaskbarSelect/releases/tag/v1.0.0-beta.22) and [testing scope](TESTING.md) for the qualified download's results and limits.
 
 ## Help and privacy
 

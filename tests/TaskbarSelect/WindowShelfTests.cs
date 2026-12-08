@@ -13,6 +13,7 @@ namespace TaskbarSelect
         [DllImport("user32.dll")] static extern uint GetGuiResources(IntPtr process, uint flags);
         [DllImport("kernel32.dll")] static extern IntPtr GetCurrentProcess();
         [DllImport("user32.dll")] static extern IntPtr GetActiveWindow();
+        [DllImport("user32.dll", EntryPoint = "GetWindowLongW")] static extern int GetWindowStyles(IntPtr window, int index);
         [DllImport("user32.dll")] static extern IntPtr SendMessage(IntPtr window, uint message, IntPtr wparam, IntPtr lparam);
         sealed class CatalogFixture : Form
         { protected override bool ShowWithoutActivation { get { return true; } } }
@@ -20,6 +21,33 @@ namespace TaskbarSelect
         { return new Display { Identity = "shelf-display", Device = "test-display", X = x, Y = y, Width = width, Height = height }; }
         static ShelfWindow Window(int handle, string key, string title)
         { return new ShelfWindow { Handle = new IntPtr(handle), Process = 10, ProcessStarted = 1000, AppKey = key, AppName = key, Title = title }; }
+
+        internal static void RunIdlePointerRefresh(Action<bool, string> assert)
+        {
+            var display = DisplayAt(-1920, 0, 1920, 1080);
+            var available = new List<Display> { display };
+            int targetReads = 0, ruleReads = 0;
+            using (var manager = new WindowShelfManager(delegate { targetReads++; return available; },
+                delegate { ruleReads++; return new List<AppRule>(); }, delegate { return false; })) {
+                manager.Refresh();
+                for (int second = 0; second < 30; second++) {
+                    for (int poll = 0; poll < 1000 / WindowShelfPolicy.ActivationPollIntervalMs; poll++)
+                        manager.PollPointer(new Point(100, 100));
+                    manager.Refresh();
+                }
+                assert(targetReads == 31 && ruleReads == 31, "Closed Ghost Bar skips repeated target and exclusion reads outside all triggers.");
+                var trigger = WindowShelfPolicy.Trigger(display);
+                available.Clear();
+                manager.PollPointer(new Point(trigger.Left, trigger.Top));
+                assert(targetReads == 32 && ruleReads == 32, "The first poll inside a cached trigger rechecks the live target and rules.");
+                manager.PollPointer(new Point(trigger.Left, trigger.Top));
+                assert(targetReads == 32 && ruleReads == 32, "A removed target does not keep a stale trigger active.");
+                available.Add(display);
+                manager.Refresh();
+                assert(targetReads == 33 && ruleReads == 33, "A controller refresh discovers available targets while the Ghost Bar is closed.");
+            }
+            Console.WriteLine("Ghost Bar idle checks per 30 seconds at 50 ms: 600 extra full refreshes avoided outside its triggers.");
+        }
 
         internal static void RunMinimizeRegistry(Action<bool, string> assert)
         {
@@ -55,6 +83,36 @@ namespace TaskbarSelect
                 writer.Wait(); registry.Dispose();
                 registry.RecordSuccessfulMinimize(Window(1, "exe:neutral", ""));
                 assert(registry.Snapshot().Length == 0, "Disposal clears authority and rejects late records");
+            }
+        }
+
+        internal static void RunPopupRevealFocus(Action<bool, string> assert)
+        {
+            Rectangle work = Screen.PrimaryScreen.WorkingArea;
+            using (var active = new Form { Text = "Owned Ghost Bar reveal foreground fixture", ShowInTaskbar = false, Opacity = 0,
+                StartPosition = FormStartPosition.Manual, Bounds = new Rectangle(work.Left + 80, work.Top + 80, 400, 300) })
+            using (var popup = new ShelfPopup("Owned Ghost Bar reveal fixture") {
+                Bounds = new Rectangle(work.Left + 100, work.Top + 100, 150, 56) }) {
+                popup.Controls.Add(new ShelfButton(96) { Location = new Point(8, 8) });
+                int activations = 0;
+                popup.Activated += delegate { activations++; };
+                active.Show();
+                Native.ShowWindowAsync(active.Handle, 5);
+                Application.DoEvents();
+                active.Activate();
+                Application.DoEvents();
+                assert(GetActiveWindow() == active.Handle, "The dedicated foreground fixture owns this test thread before revealing Ghost Bar");
+                IntPtr foreground = TaskbarMover.ForegroundWindow();
+                for (int i = 0; i < 2; i++) {
+                    popup.Show();
+                    Application.DoEvents();
+                    assert(Native.IsWindowVisible(popup.Handle) && GetActiveWindow() == active.Handle &&
+                        TaskbarMover.ForegroundWindow() == foreground && !popup.ContainsFocus && activations == 0,
+                        "Revealing the actual Ghost Bar strip keeps the pre-existing active and foreground window");
+                    assert((GetWindowStyles(popup.Handle, -20) & 8) != 0, "The nonactivating Ghost Bar still opens in the topmost band");
+                    popup.Hide();
+                    Application.DoEvents();
+                }
             }
         }
 

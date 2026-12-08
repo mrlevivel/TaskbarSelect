@@ -42,9 +42,13 @@ namespace TaskbarSelect
             Check(!intentFixture.Intent.CanPrepare(reservation, old, intentFixture.Now), "A short complete action between80ms polls cannot leave a reusable reservation.");
             // Timer objects remain disabled and have no message HWND; Stop only
             // takes their managed no-handle path. No timer is started here.
-            using (var timer = new Timer()) using (var fullscreen = new Timer()) {
+            using (var timer = new Timer()) using (var fullscreen = new Timer())
+            using (var targets = new TaskbarTargets(
+                delegate { throw new InvalidOperationException("Admission must not read a taskbar target."); },
+                delegate { throw new InvalidOperationException("Admission must not read a thumbnail."); })) {
                 Set(mover, "timer", timer); Set(mover, "fullscreenObservation", fullscreen);
                 Set(mover, "gestureDiagnostics", new TaskbarGestureDiagnostics());
+                Set(mover, "targets", targets);
                 Check(mover.TryBeginMinimizeAction() && notifications == 2, "Successful minimize admission notifies exactly once.");
                 Check(!mover.TryBeginMinimizeAction() && notifications == 2, "Already-pending minimize cannot duplicate its admission notification.");
             }

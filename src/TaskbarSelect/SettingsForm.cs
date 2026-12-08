@@ -542,7 +542,7 @@ namespace TaskbarSelect
 
     internal sealed class SettingsForm : Form
     {
-        internal const string WindowSizingHelp = "Keep window size uses the same pixel dimensions, clamped to the destination's usable work area. Relative size and position scale with both monitors' usable work areas. Apps may enforce their own minimum size or DPI behavior.";
+        internal const string WindowSizingHelp = "Keep window size retains pixel dimensions where they fit. Relative sizing preserves a floating window's shape as it scales between the monitors' usable work areas. Apps can set their own minimum size or DPI behavior.";
         internal const string GhostBarWidthHelp = "Width of the activation area at each screen's bottom-center edge, in physical pixels. A narrower area reduces accidental openings. Range: 80 to 960 px; default: 480 px. Focus activation width or height to preview the effective area on every enabled Ghost Bar; leave both fields to dismiss the preview.";
         internal const string GhostBarHeightHelp = "Height of the activation area inside each enabled Ghost Bar monitor's bottom edge, in physical pixels. Range: 1 to 96 px; default: 6 px. A shallower area reduces accidental openings near playback controls. With stacked monitors, passing into a lower monitor does not open the upper Ghost Bar; hold the pointer inside its activation band. Focus activation width or height to preview the effective area; leave both fields to dismiss the preview.";
         internal const string GhostBarDelayHelp = "How long the pointer must stay in the activation area before the Ghost Bar opens. A longer delay reduces accidental openings. Range: 100 to 1500 ms; default: 100 ms. App-preview and full-size peek timing stay the same.";
@@ -1357,10 +1357,11 @@ namespace TaskbarSelect
             row.Controls.Add(info);
             return row;
         }
-        void Describe(Control control, string description)
+        void Describe(Control control, string description, string tooltip = null)
         {
-            tips.SetToolTip(control, description);
-            control.AccessibleDescription = description;
+            tooltip = tooltip ?? description ?? "";
+            if (tips.GetToolTip(control) != tooltip) tips.SetToolTip(control, tooltip);
+            if (control.AccessibleDescription != description) control.AccessibleDescription = description;
         }
         Label CreateInfoMarker(string name, string description)
         {
@@ -1500,24 +1501,25 @@ namespace TaskbarSelect
             if (revision != controller.Revision && !nickname.Focused) { Populate(); return; }
             shortcut.Text = GlobalShortcut.Format((Keys)controller.Settings.UndoMoveShortcut);
             UpdateMonitorShortcutRows();
+            int[] actionChoices = ActionShortcutPolicy.Choices(controller.Settings);
             for (int i = 0; i < actionShortcuts.Length; i++) {
-                int value = ActionShortcutPolicy.Choices(controller.Settings)[i];
-                actionShortcuts[i].Text = GlobalShortcut.Format((Keys)value);
-                actionShortcutStatus[i].Text = controller.ActionShortcutErrors[i] ??
+                actionShortcuts[i].Text = GlobalShortcut.Format((Keys)actionChoices[i]);
+                string text = controller.ActionShortcutErrors[i] ??
                     (controller.ActionShortcuts[i].Current == Keys.None ? "Shortcut off" : "Shortcut active");
                 if (controller.ActionShortcutErrors[i] == null && controller.ActionShortcuts[i].Current != Keys.None &&
-                    (!controller.Enabled || (i == 1 && controller.MovementPaused))) actionShortcutStatus[i].Text += " | Paused";
-                Describe(actionShortcutStatus[i], actionShortcutStatus[i].Text);
-                tips.SetToolTip(actionShortcutStatus[i], controller.ActionShortcutErrors[i] ?? "");
+                    (!controller.Enabled || (i == 1 && controller.MovementPaused))) text += " | Paused";
+                actionShortcutStatus[i].Text = text;
+                Describe(actionShortcutStatus[i], text, controller.ActionShortcutErrors[i] ?? "");
             }
             int[] navigationChoices = NavigationShortcutPolicy.Choices(controller.Settings);
             for (int i = 0; i < navigationShortcuts.Length; i++) {
                 navigationShortcuts[i].Text = GlobalShortcut.Format((Keys)navigationChoices[i]);
-                navigationShortcutStatus[i].Text = controller.NavigationShortcutErrors[i] ??
+                string text = controller.NavigationShortcutErrors[i] ??
                     (controller.NavigationShortcuts[i].Current == Keys.None ? "Shortcut off" : "Shortcut active");
                 if (controller.NavigationShortcutErrors[i] == null && controller.NavigationShortcuts[i].Current != Keys.None &&
-                    (!controller.Enabled || controller.MovementPaused)) navigationShortcutStatus[i].Text += " | Paused";
-                Describe(navigationShortcutStatus[i], navigationShortcutStatus[i].Text);
+                    (!controller.Enabled || controller.MovementPaused)) text += " | Paused";
+                navigationShortcutStatus[i].Text = text;
+                Describe(navigationShortcutStatus[i], text);
             }
             shortcutStatus.Text = controller.ShortcutError ?? (controller.UndoShortcut.Current == Keys.None ? "Shortcut off" : "Shortcut active");
             tips.SetToolTip(shortcutStatus, controller.ShortcutError ?? "");
@@ -1533,13 +1535,14 @@ namespace TaskbarSelect
             Describe(pauseAll, controller.Enabled ? "Show all taskbars temporarily. Your saved choices are kept." :
                 "Reapply your saved taskbar visibility choices.");
             Describe(pauseAllHelp, tips.GetToolTip(pauseAll));
-            status.Text = TaskbarStatus(controller.Enabled, controller.Bars, controller.Displays, controller.Settings);
-            if (controller.MovementPaused && controller.Enabled) status.Text += " | Moves paused";
+            status.Text = TaskbarStatus(controller.Enabled, controller.Bars, controller.Displays, controller.Settings) +
+                (controller.MovementPaused && controller.Enabled ? " | Moves paused" : "");
             error.Text = controller.TaskbarRecoveryError ?? controller.FocusIndicatorError ??
                 (controller.Administrator != null && !String.IsNullOrEmpty(controller.Administrator.LastError) ? controller.Administrator.LastError : null) ?? controller.Mover.LastStatus;
             bool missing = SecondaryTaskbarsMissing(controller.Displays, controller.Bars);
             setupRow.Visible = missing;
-            setupRowStyle.Height = missing ? SetupRowHeight(setupRow, DeviceDpi) : 0;
+            int setupHeight = missing ? SetupRowHeight(setupRow, DeviceDpi) : 0;
+            if (setupRowStyle.Height != setupHeight) setupRowStyle.Height = setupHeight;
         }
         void UpdateAdministratorStatus()
         {

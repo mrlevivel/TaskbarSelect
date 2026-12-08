@@ -15,7 +15,7 @@ namespace TaskbarSelect
     internal sealed class TaskbarTargets : IDisposable
     {
         internal enum DiagnosticStage { Queued, Reader, ReadAppButton, TaskbarRectangle, ResolveWindows, WindowAppIdentity, AppCatalogIdentity, Preview, VerifyOrigin, Complete }
-        internal enum DiagnosticOutcome { Pending, Matched, ReaderMiss, ReaderError, ReadAppButtonMiss, TaskbarRectangleFailed, QueueTimeout, ReaderTimeout, ReaderLimit, QueueEvicted, HoverReplaced, Disposed, ReaderStartFailed, HoverPreempted, HoverBackoff }
+        internal enum DiagnosticOutcome { Pending, Matched, ReaderMiss, ReaderError, ReadAppButtonMiss, TaskbarRectangleFailed, QueueTimeout, ReaderTimeout, ReaderLimit, QueueEvicted, HoverReplaced, Disposed, ReaderStartFailed, HoverPreempted, HoverBackoff, GestureSuperseded }
         internal enum ShellProofOutcome { NotApplicable, Pending, Grouped, BudgetSkipped, TargetMismatch, ShellMismatch, CacheHit, ReaderBusy, ReaderTimeout, ReadError, IdentityMismatch, RevalidationFailed, ProbeExpired, Proved }
         internal enum ShellProofPhase { None, Target, Shell, Cache, Reader, Identity, Complete }
         internal enum ButtonIdentityKind { None, Generated, Other }
@@ -238,7 +238,7 @@ namespace TaskbarSelect
         {
             internal Probe Probe;
             internal long Generation;
-            internal bool Hover;
+            internal bool Hover, Superseded;
         }
         internal sealed class PreviewSelection
         {
@@ -273,6 +273,7 @@ namespace TaskbarSelect
         internal static int ActiveReaders { get { return Interlocked.CompareExchange(ref activeReaders, 0, 0); } }
         readonly Timer watchdog;
         bool disposed, watching;
+        int supersededReaders;
         long generation;
         ReaderWork active;
         Probe hover;
@@ -310,6 +311,29 @@ namespace TaskbarSelect
         internal Probe Verify(IntPtr taskbar, TaskbarMover.Point point, PreferredWindow preferred)
         {
             return QueueCheck(new Probe { Taskbar = taskbar, Point = point, Preferred = preferred });
+        }
+        internal void CancelVerification(Probe probe)
+        {
+            if (probe == null) return;
+            lock (gate) {
+                if (disposed || probe.Complete) return;
+                if (active != null && !active.Hover && Object.ReferenceEquals(active.Probe, probe)) {
+                    // This gesture no longer owns publication. Its actual reader
+                    // still holds a lease until it exits, and existing cache stays valid.
+                    active.Superseded = true;
+                    supersededReaders++;
+                    active = null;
+                    CompleteMiss(probe, DiagnosticOutcome.GestureSuperseded);
+                    StartWorker();
+                    return;
+                }
+                int count = checks.Count;
+                for (int index = 0; index < count; index++) {
+                    Probe waiting = checks.Dequeue();
+                    if (Object.ReferenceEquals(waiting, probe)) CompleteMiss(waiting, DiagnosticOutcome.GestureSuperseded);
+                    else checks.Enqueue(waiting);
+                }
+            }
         }
         internal void LeaveHover()
         {
@@ -383,6 +407,9 @@ namespace TaskbarSelect
             }
             if (!ReserveReader(isHover)) {
                 if (isHover) { CompleteMiss(hover, DiagnosticOutcome.ReaderLimit); hover = null; SetWatching(false); return; }
+                // A discarded gesture can still be returning from its provider.
+                // Wait for that lease within the queued click's existing budget.
+                if (supersededReaders != 0) { SetWatching(true); return; }
                 // A provider cannot be forcibly cancelled. Retry on a later request
                 // once a retired reader returns, rather than creating more threads.
                 ClearSnapshots(); CompletePending(DiagnosticOutcome.ReaderLimit); SetWatching(false); return;
@@ -509,8 +536,8 @@ namespace TaskbarSelect
             finally {
                 activeProbe = previousProbe;
                 activeHoverProbe = previousHoverProbe;
-                try {
-                    lock (gate) {
+                lock (gate) {
+                    try {
                         if (!disposed && Object.ReferenceEquals(active, work) && generation == work.Generation && !probe.Complete) {
                             if (Expired(probe, Stopwatch.GetTimestamp())) Retire(work);
                             else {
@@ -539,11 +566,13 @@ namespace TaskbarSelect
                                 probe.Complete = true; active = null;
                             }
                         }
+                    } finally {
+                        // Publish that this reader is done and release its lease
+                        // before a new verification can see the empty active slot.
+                        if (work.Superseded) supersededReaders--;
+                        Interlocked.Decrement(ref activeReaders);
+                        StartWorker();
                     }
-                }
-                finally {
-                    Interlocked.Decrement(ref activeReaders);
-                    lock (gate) StartWorker();
                 }
             }
         }

@@ -75,7 +75,14 @@ function Get-InstallerLifecycleBaseline {
                 SetupSha256 = 'a5b25075b4d05e611e5c2d6d7f35b09a58a525cd1f4fe2a8438a72574ee48edf';
                 ChecksumsSha256 = '13753d286ff37c414bad35e81edafa6c9d57b22c397148186ca579187b0bf1db' }
         }
-        default { throw 'The lifecycle gate requires an explicitly supported production beta.12 through beta.21 artifact.' }
+        '1.0.0-beta.22' {
+            return [pscustomobject]@{ Version = '1.0.0-beta.21'; ReleaseTag = 'v1.0.0-beta.21'; Directory = 'TaskbarSelect-beta21-baseline';
+                Filename = 'TaskbarSelect-1.0.0-beta.21-Setup.exe';
+                PublicReleaseBase = 'https://github.com/mrlevivel/TaskbarSelect/releases/download/v1.0.0-beta.21/';
+                SetupSha256 = '163a8721f36ac4bd74cc7e5ca78b86aa852e5c31358b729965fe6c5fb60435e0';
+                ChecksumsSha256 = 'dca5aca69abc7c86f83128790e4ef8db4c733d166a62bd36d7648fc0d260221c' }
+        }
+        default { throw 'The lifecycle gate requires an explicitly supported production beta.12 through beta.22 artifact.' }
     }
 }
 

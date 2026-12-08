@@ -143,10 +143,12 @@ namespace TaskbarSelect
 
         internal static bool ObserveForegroundForClick(TaskbarMover.Click candidate, uint eventTime, uint now)
         {
-            // Out-of-context WinEvents can be delivered after a later mouse-down.
-            // Such an older event must not replace that click's selection evidence.
-            return candidate == null || !candidate.NativeGesture || candidate.PreviewOnly ||
-                candidate.Taskbar == IntPtr.Zero || candidate.Verification == null || !candidate.Verification.Complete ||
+            if (candidate == null || !candidate.NativeGesture || candidate.PreviewOnly || candidate.Taskbar == IntPtr.Zero)
+                return true;
+            // The callback can deliver a WinEvent that predates the mouse-down.
+            // Reject it even while the icon reader has yet to identify the app.
+            if (unchecked((int)(eventTime - candidate.NativeDownTime)) < 0) return false;
+            return candidate.Verification == null || !candidate.Verification.Complete ||
                 candidate.Verification.Result == null || !candidate.Verification.Result.NeedsNativeSelection ||
                 IsFreshEvent(candidate.NativeDownTime, eventTime, now);
         }

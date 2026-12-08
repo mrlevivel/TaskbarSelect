@@ -96,6 +96,12 @@ try {
     foreach ($receipt in @($result, $adapter, $smoke)) { if ($receipt.sourceSha -cne $env:GITHUB_SHA) { throw 'Source-bound lifecycle evidence differs.' } }
     if ($result.appSha256 -cne $hash -or $adapter.appSha256 -cne $hash -or $smoke.exeSha256.ToLowerInvariant() -cne $hash -or $probe.BoundaryAppSha256 -cne $hash -or
         (Get-FileHash -LiteralPath $app -Algorithm SHA256).Hash.ToLowerInvariant() -cne $hash) { throw 'Artifact-bound lifecycle evidence differs.' }
+    if ($version -ceq '1.0.0-beta.22') {
+        $popupCache = Join-Path $repo 'artifacts\MultiAppPopupCache.dll'
+        $popupCacheHash = (Get-FileHash -LiteralPath $popupCache -Algorithm SHA256).Hash
+        if ($smoke.popupCacheSha256 -ine $popupCacheHash) { throw 'Installed native popup cache evidence differs from its build output.' }
+        Assert-InstallerChecksum -Lines (Get-Content -LiteralPath $checksums) -Filename 'MultiAppPopupCache.dll' -Hash $popupCacheHash
+    }
     if ($result.version -cne $version -or $smoke.version -cne $version -or $smoke.setupSha256.ToLowerInvariant() -cne $setupHash -or $smoke.previousSetupSha256.ToLowerInvariant() -cne $baselineHash -or $smoke.upgradeFrom -cne $baselineSpec.Version -or
         (Get-FileHash -LiteralPath $setup -Algorithm SHA256).Hash.ToLowerInvariant() -cne $setupHash -or
         (Get-FileHash -LiteralPath $checksums -Algorithm SHA256).Hash.ToLowerInvariant() -cne $checksumsHash -or

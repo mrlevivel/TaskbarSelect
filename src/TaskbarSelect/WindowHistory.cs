@@ -75,7 +75,7 @@ namespace TaskbarSelect
         }
         static Native.Rect? ReadBounds(IntPtr window)
         { Native.Rect bounds; return Native.GetWindowRect(window, out bounds) ? bounds : (Native.Rect?)null; }
-        static Placement? ReadPlacement(IntPtr window)
+        internal static Placement? ReadPlacement(IntPtr window)
         {
             var placement = new Placement { Length = Marshal.SizeOf(typeof(Placement)) };
             return GetWindowPlacement(window, ref placement) ? placement : (Placement?)null;
@@ -248,6 +248,13 @@ namespace TaskbarSelect
                 }
                 if (!positionApi(entry.Window, IntPtr.Zero, actual.Left, actual.Top,
                     actual.Right - actual.Left, actual.Bottom - actual.Top, 0x10 | 0x200 | 0x4)) return false;
+                // A window can accept the positioning call and still constrain
+                // its geometry. Keep this Undo entry until Windows confirms it.
+                if (!Alive(entry) || observations.Minimized(entry.Window) || observations.Maximized(entry.Window)) return false;
+                var observed = observations.Bounds(entry.Window);
+                var monitor = observations.WindowMonitor(entry.Window);
+                if (!observed.HasValue || !AreaPolicy.Equal(observed.Value, actual) ||
+                    !monitor.HasValue || !SameMonitor(current, monitor.Value)) return false;
                 entries.Pop();
                 return true;
             }

@@ -324,6 +324,42 @@ namespace TaskbarSelect
             }
         }
 
+        internal static void ActiveMonitorIdentityChecks(Action<bool, string> assert)
+        {
+            using (var fixture = new Fixture()) {
+                var primary = fixture.Connected[0];
+                var activePath = new DisplayConfigMonitors.Target(primary.Device.ToUpperInvariant(),
+                    primary.Identity.ToUpperInvariant(), "Verified connected monitor");
+                var replacementPath = new DisplayConfigMonitors.Target(primary.Device, "replacement-monitor", "Different monitor");
+                var paths = DisplayConfigMonitors.ResolveTargets(new[] { activePath });
+                Func<Dictionary<string, DisplayConfigMonitors.Target>> read = delegate { return Volatile.Read(ref paths); };
+                fixture.Manager.SearchIdentityReader = delegate(Display display) { return WindowShelfManager.ReadSearchIdentity(display, read); };
+                assert(fixture.Open(0) && fixture.Popup != null && !fixture.Popup.Visible,
+                    "Ghost Search opens on the verified active target regardless of path casing or unavailable legacy identity");
+                fixture.WindowReader = delegate {
+                    // A reconnected display reuses the source and geometry while the controller
+                    // still has its last known target. Change only the verified live path.
+                    Interlocked.Exchange(ref paths, DisplayConfigMonitors.ResolveTargets(new[] { replacementPath }));
+                    return new List<ShelfWindow>();
+                };
+                fixture.Select();
+                assert(fixture.WaitIdle() && fixture.Launches == 0 && fixture.Moves == 0 &&
+                    fixture.Popup.StatusText.Contains("destination display changed"),
+                    "A replacement active monitor cancels a queued launch even before the controller discovers it");
+                fixture.Manager.Refresh();
+                assert(fixture.Popup == null && !fixture.TimerActive,
+                    "Refresh retires the previous Search after detecting replacement of its verified target");
+                paths = DisplayConfigMonitors.ResolveTargets(new[] { activePath, replacementPath });
+                assert(!fixture.Open(0) && fixture.Popup == null,
+                    "Clone paths on a single source cannot authorize opening Ghost Search");
+                paths = DisplayConfigMonitors.ResolveTargets(new DisplayConfigMonitors.Target[0]);
+                assert(!fixture.Open(0) && fixture.Popup == null,
+                    "No active path cannot authorize opening Ghost Search from a stale connected list");
+                paths = DisplayConfigMonitors.ResolveTargets(new[] { activePath });
+                assert(fixture.Open(0), "Ghost Search can reopen after the exact active target is verified again");
+            }
+        }
+
         internal static void Run(Action<bool, string> assert)
         {
             var primary = new Display { Device = "DISPLAY", Identity = "stable", Primary = true, Width = 1920, Height = 1080 };
@@ -339,6 +375,7 @@ namespace TaskbarSelect
             assert(!KeyboardSearchDestination.Same(primary, copy), "Keyboard destination matching captures stacked monitor geometry");
             copy = KeyboardSearchDestination.Copy(primary); copy.Width = 159;
             assert(!KeyboardSearchDestination.Eligible(copy), "Keyboard Search rejects unusably small display surfaces");
+            ActiveMonitorIdentityChecks(assert);
             OutsidePointerChecks(assert);
             KeyboardToggleChecks(assert);
 

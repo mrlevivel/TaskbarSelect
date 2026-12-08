@@ -83,7 +83,95 @@ namespace TaskbarSelect
         // geometry. It never creates a native window, hook or input operation.
         internal static void RunTargets(Action<bool, string> check)
         {
-            Lifecycle(check); Guards(check); Races(check); MovementEvents(check); Geometry(check); ShellSurfaceChecks(check);
+            Lifecycle(check); Guards(check); Races(check); MovementEvents(check); TaskbarHandoff(check); Geometry(check); ShellSurfaceChecks(check);
+        }
+        static void TaskbarHandoff(Action<bool, string> check)
+        {
+            var fixture = new Fixture();
+            IntPtr selected = fixture.Foreground, source = new IntPtr(1), destination = new IntPtr(2);
+            IntPtr other = new IntPtr(43), popup = new IntPtr(44);
+            DateTime release = new DateTime(2026, 12, 2, 0, 0, 0, DateTimeKind.Utc);
+            var group = new TaskbarTargets.Target { Windows = new[] { new TaskbarTargets.WindowIdentity { Window = selected } } };
+            var click = new TaskbarMover.Click { PreviewOnly = true, NativeSelection = new NativePreviewSelection(popup, 90, popup),
+                PriorWindow = other, TargetMonitor = destination, Origin = group };
+            IntPtr activated = IntPtr.Zero;
+            Func<IntPtr, IntPtr, long, DateTime, bool> shouldHold = (window, monitor, elapsed, observedAt) =>
+                TaskbarMover.PendingClickMayMoveForeground(click, window, monitor, release.AddMilliseconds(elapsed),
+                    (uint)(100 + elapsed), activated, observedAt);
+            check(!shouldHold(selected, source, 0, DateTime.MinValue), "A pressed thumbnail leaves the focus frame alone until release");
+            click.ReleasedAt = release;
+            click.NativeSelection.Release(100);
+            check(shouldHold(selected, source, 10, DateTime.MinValue), "A released remote group member waits through the gap before the activation event");
+            click.Origin = null;
+            check(shouldHold(selected, source, 10, DateTime.MinValue) && !shouldHold(selected, source, 101, DateTime.MinValue),
+                "A cold popup gets one short interval to deliver the window's activation");
+            click.Origin = group;
+            click.NativeSelection.Observe(selected, 110);
+            check(shouldHold(selected, source, 20, release), "The popup's selected window holds its source frame during verification");
+            check(shouldHold(selected, source, 700, release), "A slow exact thumbnail lookup keeps the popup's selected frame on hold");
+            click.RequireExplorerPreviewSelection = true;
+            check(!shouldHold(selected, source, 501, release), "A popup that requires native proof stays within its existing selection deadline");
+            click.RequireExplorerPreviewSelection = false;
+            check(!shouldHold(selected, destination, 20, release) && !shouldHold(other, source, 20, release) &&
+                !shouldHold(selected, source, 1001, release), "The focus hold bypasses same-monitor and unrelated windows and expires");
+            Action<bool> update = hold => fixture.Controller.Update(1, "Original", false, holdForTaskbarMove: window => hold && window == selected);
+            update(shouldHold(selected, source, 20, release));
+            check(fixture.Creations == 0 && fixture.Observers.Count == 1, "The handoff watches the selected window without revealing a source frame");
+            fixture.Target.Frame.Offset(500, 0);
+            fixture.Observers[0].Emit(FocusIndicatorChangeKind.Location);
+            update(true);
+            check(fixture.Creations == 0, "A refresh during the move cannot start a reveal");
+            fixture.Controller.ObserveForeground(selected);
+            update(false);
+            fixture.Clock += 119;
+            update(false);
+            check(fixture.Creations == 0, "A repeated foreground event preserves the destination geometry settle check");
+            fixture.Clock++;
+            update(false);
+            update(false);
+            check(fixture.Creations == 1 && fixture.Controller.Visible && fixture.Observers.Count == 1 &&
+                fixture.Surfaces[0].Last.Target.Frame == fixture.Target.Frame, "The settled destination is the only surface created for the handoff");
+            fixture.Controller.ObserveForeground(other);
+            check(fixture.Controller.Visible, "A queued popup event cannot restart the current window's reveal");
+            fixture.Foreground = other;
+            fixture.Controller.ObserveForeground(other);
+            check(!fixture.Controller.Visible, "An unrelated foreground still clears the previous frame immediately");
+            fixture.Controller.Dispose();
+
+            var cancelled = new Fixture();
+            cancelled.Controller.Update(1, "Original", false, holdForTaskbarMove: window => true);
+            cancelled.Update();
+            check(cancelled.Creations == 1 && cancelled.Controller.Visible, "A cancelled handoff with stationary geometry resumes the frame immediately");
+            cancelled.Controller.Update(1, "Original", false, holdForTaskbarMove: window => true);
+            cancelled.Update();
+            check(cancelled.Creations == 1 && cancelled.Controller.Visible, "A cancelled click leaves an existing stationary frame in place");
+            cancelled.Controller.Dispose();
+
+            var noEvent = new Fixture();
+            noEvent.Controller.Update(1, "Original", false, holdForTaskbarMove: window => true);
+            noEvent.Target.Frame.Offset(500, 0);
+            noEvent.Update();
+            check(noEvent.Creations == 0, "Geometry sampling waits for the destination to settle even without a location callback");
+            noEvent.Clock += 120;
+            noEvent.Update();
+            check(noEvent.Creations == 1 && noEvent.Surfaces[0].Last.Target.Frame == noEvent.Target.Frame,
+                "A sampled move reveals once at the destination");
+            noEvent.Controller.Dispose();
+
+            click.PreviewOnly = false;
+            click.Origin = null;
+            click.Verification = new TaskbarTargets.Probe();
+            click.Taskbar = new IntPtr(45);
+            activated = selected;
+            check(shouldHold(selected, source, 20, release) && !shouldHold(other, source, 20, release) &&
+                !shouldHold(selected, source, 151, release),
+                "A cold single-button probe briefly holds only a fresh remote activation");
+            var single = new TaskbarTargets.Target { Window = selected, Button = new TaskbarMover.Click() };
+            click.Origin = single;
+            check(shouldHold(selected, source, 20, release) && !shouldHold(other, source, 20, release),
+                "A single taskbar button holds only its exact remote window");
+            single.Button.Grouped = true;
+            check(!shouldHold(selected, source, 20, release), "Opening a group chooser is not a window selection");
         }
         static void ShellSurfaceChecks(Action<bool, string> check)
         {

@@ -1,6 +1,6 @@
 # Taskbar Select User Guide
 
-> **Beta 21 for Windows 11 x64.** See the [testing scope](../TESTING.md) and [release page](https://github.com/mrlevivel/TaskbarSelect/releases/tag/v1.0.0-beta.21) for executed checks and known limitations.
+> **Beta 22 for Windows 11 x64.** See the [testing scope](../TESTING.md) and [release page](https://github.com/mrlevivel/TaskbarSelect/releases/tag/v1.0.0-beta.22) for executed checks and known limitations.
 
 This guide covers connected-display shortcuts, relative sizing for snapped and floating windows, and maximized-move Undo alongside existing features. Normal launch uses the production profile. The **isolated test** label appears only with an explicit trial profile.
 
@@ -8,15 +8,15 @@ This guide covers connected-display shortcuts, relative sizing for snapped and f
 
 ## Installing the Beta
 
-Download beta 21 from the [official release page](https://github.com/mrlevivel/TaskbarSelect/releases/tag/v1.0.0-beta.21). Choose Setup or the portable package; GitHub's source-code archives contain the project rather than a ready-to-run app.
+Download beta 22 from the [official release page](https://github.com/mrlevivel/TaskbarSelect/releases/tag/v1.0.0-beta.22). Choose Setup or the portable package; GitHub's source-code archives contain the project rather than a ready-to-run app.
 
-1. Download **TaskbarSelect-1.0.0-beta.21-Setup.exe** and the matching **SHA256SUMS.txt** from that release page.
-2. Compare the installer's SHA-256 with the matching line in `SHA256SUMS.txt`. In PowerShell opened in the download folder, run `Get-FileHash .\TaskbarSelect-1.0.0-beta.21-Setup.exe -Algorithm SHA256`.
+1. Download **TaskbarSelect-1.0.0-beta.22-Setup.exe** and the matching **SHA256SUMS.txt** from that release page.
+2. Compare the installer's SHA-256 with the matching line in `SHA256SUMS.txt`. In PowerShell opened in the download folder, run `Get-FileHash .\TaskbarSelect-1.0.0-beta.22-Setup.exe -Algorithm SHA256`.
 3. Run Setup and keep the default per-user location unless you have a reason to choose another. No administrator access is needed. Open **Taskbar Select** from the Start menu after installation.
 
 Use 64-bit Windows 11. Windows includes the .NET Framework runtime used by Taskbar Select, so a separate runtime installation is normally unnecessary. The app and installer are unsigned; SmartScreen may warn. A matching checksum confirms the download's integrity, not the publisher's identity. If Windows or security software blocks the build, stop and check with the person providing it; do not change security settings to complete this guide.
 
-For a portable trial, verify **TaskbarSelect-1.0.0-beta.21-portable.zip** against the supplied checksum, extract the whole archive into a folder you can keep, and open `TaskbarSelect.exe`. It uses the same Windows-user settings and Startup entry as an installed copy. Before switching copies, use the running app's tray menu **Restore and exit**, then confirm it stopped and taskbars were restored. Closing the settings window leaves it running.
+For a portable trial, verify **TaskbarSelect-1.0.0-beta.22-portable.zip** against the supplied checksum, extract the whole archive into a folder you can keep, and open `TaskbarSelect.exe`. It uses the same Windows-user settings and Startup entry as an installed copy. Before switching copies, use the running app's tray menu **Restore and exit**, then confirm it stopped and taskbars were restored. Closing the settings window leaves it running.
 
 <a id="isolated-beta13-portable-trial"></a>
 
@@ -62,6 +62,8 @@ Hover over an information marker or control for help. Closing the settings windo
 ## Window Movement
 
 **Bring windows to the taskbar I use**, under **All displays**, is an optional experiment, off by default. Click an app's taskbar button on another monitor to bring its window there. For grouped windows, hover or click to open the thumbnails, then choose one; only that selected window should move. Same-monitor clicks retain normal Windows behavior, including native grouped-window previews.
+
+On the main Windows taskbar, point inside a window's thumbnail to see the matching window on its own monitor. Right-click the thumbnail to focus the window there, or left-click to bring it to your monitor. If the group contains identical titles, Taskbar Select skips the hover cue for those thumbnails and leaves their right-clicks to Windows. It can still identify the other titles.
 
 Start, Search, Widgets, Task View and tray controls are excluded. Fullscreen windows require the separate **Allow moving fullscreen apps** opt-in. Deliberate icon drags are handed back to Windows for reordering. If the app cannot verify the selected window, it leaves the interaction to Windows instead of guessing. Clicks are not recorded and Windows' global drag settings are not changed.
 
@@ -202,7 +204,7 @@ In-app installation is available only from the verified installed production app
 
 The updater reads published releases through anonymous GitHub access. A private repository is unavailable to it even if your signed-in browser can view that repository; draft releases are not offered as updates. While a build is being reviewed privately, use the reviewed Setup provided by the maintainer. The updater does not use your browser session, ask for a password or accept a GitHub token. See the release page for the exact public-feed and updater validation scope.
 
-See the [beta 21 testing scope](../TESTING.md) for current package and guided-upgrade qualification.
+See the [beta 22 testing scope](../TESTING.md) for current package and guided-upgrade qualification.
 
 ### Uninstall
 

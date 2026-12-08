@@ -1,4 +1,8 @@
-param([string]$OutputDirectory = (Join-Path $PSScriptRoot 'artifacts'), [string]$NativeCompilerCache)
+param(
+    [string]$OutputDirectory = (Join-Path $PSScriptRoot 'artifacts'),
+    [string]$NativeCompilerCache,
+    [switch]$ReaderContractOnly
+)
 $ErrorActionPreference = 'Stop'
 # A Windows PowerShell child can inherit PowerShell 7's module search path.
 # Select this runtime's compatible modules in this process only; Package.ps1
@@ -9,13 +13,14 @@ foreach ($module in @('Microsoft.PowerShell.Utility', 'Microsoft.PowerShell.Arch
 $compiler = Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
 $wpf = Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319\WPF'
 if (-not (Test-Path -LiteralPath $compiler)) { throw 'The Windows .NET Framework C# compiler was not found.' }
+$OutputDirectory = [IO.Path]::GetFullPath($OutputDirectory)
 $null = New-Item -ItemType Directory -Force -Path $OutputDirectory
 $output = Join-Path $OutputDirectory 'TaskbarSelect.exe'
 $icon = Join-Path $PSScriptRoot 'assets\TaskbarSelect.ico'
 $manifest = Join-Path $PSScriptRoot 'src\TaskbarSelect\app.manifest'
 if (-not (Test-Path -LiteralPath $icon)) { throw 'Build the application icon with build/Build-Icon.cjs first.' }
 if (-not (Test-Path -LiteralPath $manifest)) { throw 'The application manifest is missing.' }
-$toolbarResources = @(Get-ChildItem -LiteralPath (Join-Path $PSScriptRoot 'assets\toolbar') -Filter '*.png' | ForEach-Object { "/resource:$($_.FullName),TaskbarSelect.Toolbar.$($_.Name)" })
+$toolbarResources = @(Get-ChildItem -LiteralPath (Join-Path $PSScriptRoot 'assets\toolbar') -Filter '*.png' | Sort-Object Name | ForEach-Object { "/resource:$($_.FullName),TaskbarSelect.Toolbar.$($_.Name)" })
 $newSources = @('src\TaskbarSelect\PersistentAdministrator.cs', 'tests\TaskbarSelect\PersistentAdministratorTests.cs', 'tests\TaskbarSelect\PersistentAdministratorHostTests.cs', 'src\TaskbarSelect\ActivationPreview.cs', 'tests\TaskbarSelect\ActivationPreviewTests.cs', 'src\TaskbarSelect\AppCatalog.cs', 'src\TaskbarSelect\WindowHistory.cs', 'src\TaskbarSelect\WindowMoveWorker.cs', 'src\TaskbarSelect\WindowMoveCoordinator.cs', 'tests\TaskbarSelect\WindowMoveCoordinatorTests.cs', 'tests\TaskbarSelect\WindowMoveTimeoutTests.cs', 'src\TaskbarSelect\SettingsHistory.cs', 'src\TaskbarSelect\SettingsForm.cs', 'src\TaskbarSelect\GlobalShortcut.cs', 'src\TaskbarSelect\ShortcutDialog.cs', 'src\TaskbarSelect\TaskbarTargets.cs', 'tests\TaskbarSelect\TaskbarTargetRecoveryTests.cs', 'src\TaskbarSelect\TaskbarInput.cs', 'src\TaskbarSelect\NativePreviewSelection.cs', 'src\TaskbarSelect\Recovery.cs', 'src\TaskbarSelect\WindowShelf.cs', 'tests\TaskbarSelect\WindowShelfTests.cs', 'tests\TaskbarSelect\WindowMoveRecoveryTests.cs', 'src\TaskbarSelect\SnapWorkAreas.cs', 'tests\TaskbarSelect\SnapWorkAreaTests.cs', 'src\TaskbarSelect\ShelfPreviews.cs', 'tests\TaskbarSelect\ShelfPreviewTests.cs', 'src\TaskbarSelect\ShelfPeek.cs', 'tests\TaskbarSelect\ShelfPeekTests.cs', 'src\TaskbarSelect\ShelfPeekInteraction.cs') | ForEach-Object { Join-Path $PSScriptRoot $_ }
 $newSources += @('src\TaskbarSelect\AppProfile.cs', 'tests\TaskbarSelect\ProfileFixTests.cs', 'src\TaskbarSelect\MonitorShortcutPolicy.cs', 'src\TaskbarSelect\FullscreenMovePolicy.cs', 'tests\TaskbarSelect\Beta7FullscreenTests.cs', 'tests\TaskbarSelect\FeatureFixTests.cs', 'tests\TaskbarSelect\MovementFixTests.cs', 'tests\TaskbarSelect\GhostReturnTests.cs', 'src\TaskbarSelect\WindowAppIdentity.cs', 'tests\TaskbarSelect\SettingsTaskbarIdentityTests.cs', 'tests\TaskbarSelect\SteamIdentityTests.cs', 'tests\TaskbarSelect\CaptionlessMaximizedTests.cs', 'tests\TaskbarSelect\MinimizedFullscreenTests.cs') | ForEach-Object { Join-Path $PSScriptRoot $_ }
 $newSources += @('src\TaskbarSelect\GhostAppCatalog.cs', 'tests\TaskbarSelect\GhostAppCatalogTests.cs', 'src\TaskbarSelect\GhostLaunchCoordinator.cs', 'tests\TaskbarSelect\GhostLaunchCoordinatorTests.cs', 'src\TaskbarSelect\GhostSearchPopup.cs', 'tests\TaskbarSelect\GhostSearchPopupTests.cs', 'src\TaskbarSelect\GhostSearchSession.cs', 'tests\TaskbarSelect\GhostSearchIntegrationTests.cs', 'tests\TaskbarSelect\GhostSearchCancellationTests.cs') | ForEach-Object { Join-Path $PSScriptRoot $_ }
@@ -62,25 +67,57 @@ $newSources += @('src\TaskbarSelect\AppUpdates.cs', 'tests\TaskbarSelect\AppUpda
 $newSources += @('src\TaskbarSelect\OwnedSnapPolicy.cs', 'tests\TaskbarSelect\OwnedSnapPolicyTests.cs', 'src\TaskbarSelect\OwnedSnapMovement.cs', 'tests\TaskbarSelect\OwnedSnapMovementTests.cs', 'src\TaskbarSelect\OwnedSnapKeyboard.cs', 'src\TaskbarSelect\OwnedSnapController.cs', 'tests\TaskbarSelect\OwnedSnapPrototypeTests.cs') | ForEach-Object { Join-Path $PSScriptRoot $_ }
 $newSources += @('tests\TaskbarSelect\OwnedSnapRoutingTests.cs', 'src\TaskbarSelect\AdministratorWindowIndicators.cs', 'tests\TaskbarSelect\AdministratorWindowIndicatorTests.cs') | ForEach-Object { Join-Path $PSScriptRoot $_ }
 $newSources += @('src\TaskbarSelect\AdministratorSnapProtocol.cs', 'tests\TaskbarSelect\AdministratorSnapProtocolTests.cs', 'src\TaskbarSelect\AdministratorSnapInput.cs', 'tests\TaskbarSelect\AdministratorSnapInputTests.cs') | ForEach-Object { Join-Path $PSScriptRoot $_ }
+$newSources += Join-Path $PSScriptRoot 'src\TaskbarSelect\ShelfLocationOutline.cs'
+$newSources += Join-Path $PSScriptRoot 'src\TaskbarSelect\NativeThumbnailPeek.cs'
+$readerSource = Join-Path $PSScriptRoot 'src\NativeThumbnailTrial'
+$readerManaged = @('PreviewTester.cs', 'NativeTaskbar.cs', 'ShellCards.cs', 'WindowCatalog.cs', 'FocusTarget.cs') | ForEach-Object { Join-Path $readerSource $_ }
 $common = @('/nologo', '/target:winexe', '/platform:x64', '/optimize+', '/warnaserror+',
     '/r:System.Windows.Forms.dll', '/r:System.Drawing.dll', '/r:System.Web.Extensions.dll', '/r:System.Management.dll',
     ("/r:$(Join-Path $wpf 'UIAutomationClient.dll')"), ("/r:$(Join-Path $wpf 'UIAutomationTypes.dll')"), ("/r:$(Join-Path $wpf 'WindowsBase.dll')"),
     ("/win32icon:$icon"), ("/win32manifest:$manifest"), ("/resource:$icon,TaskbarSelect.Icon"))
 $sources = @('src\TaskbarSelect\AssemblyInfo.cs', 'src\TaskbarSelect\Native.cs', 'src\TaskbarSelect\DisplayConfigMonitors.cs', 'src\TaskbarSelect\MonitorNames.cs', 'src\TaskbarSelect\TaskbarMover.cs', 'src\TaskbarSelect\Program.cs', 'src\TaskbarSelect\DisplayIdentifier.cs', 'src\TaskbarSelect\WorkAreas.cs', 'src\TaskbarSelect\Startup.cs', 'tests\TaskbarSelect\Tests.cs') |
     ForEach-Object { Join-Path $PSScriptRoot $_ }
-foreach ($source in ($sources + $newSources)) { if (-not (Test-Path -LiteralPath $source)) { throw "A required shared source file is missing: $source" } }
-$nativeOutput = Join-Path ([IO.Path]::GetFullPath($OutputDirectory)) 'administrator-native'
+$managedSources = $sources + $newSources + $readerManaged
+foreach ($source in $managedSources) { if (-not (Test-Path -LiteralPath $source -PathType Leaf)) { throw "A required shared source file is missing: $source" } }
+
+function Invoke-ManagedCompiler([string]$Target, [string[]]$CompilerArguments) {
+    # Windows process creation has a fixed command-line limit. Put the source,
+    # reference and resource arguments in the compiler's UTF-8 response file.
+    $response = Join-Path ([IO.Path]::GetTempPath()) ('TaskbarSelect-' + [Guid]::NewGuid().ToString('N') + '.rsp')
+    try {
+        $lines = $CompilerArguments | ForEach-Object { '"' + $_ + '"' }
+        [IO.File]::WriteAllLines($response, [string[]]$lines, (New-Object Text.UTF8Encoding($true)))
+        & $compiler "@$response"
+        if ($LASTEXITCODE -ne 0) { throw "$Target compiler failed: $LASTEXITCODE" }
+    } finally {
+        if (Test-Path -LiteralPath $response) { Remove-Item -LiteralPath $response }
+    }
+}
+
+if ($ReaderContractOnly) {
+    $contractSource = Join-Path $PSScriptRoot 'tests\NativeThumbnailTrial\PreviewReaderContractTests.cs'
+    $contractEntry = Join-Path $PSScriptRoot 'build\PopupReaderContractEntry.cs'
+    $contract = Join-Path $OutputDirectory 'PreviewReaderContractTests.exe'
+    $contractArguments = @('/target:exe', '/main:PopupReaderContractEntry', "/out:$contract", $contractSource, $contractEntry)
+    Invoke-ManagedCompiler 'Native thumbnail reader contract' ($common + $contractArguments + $toolbarResources + $managedSources)
+    return
+}
+
+$nativeOutput = Join-Path $OutputDirectory 'administrator-native'
 $null = New-Item -ItemType Directory -Path $nativeOutput -Force
+$readerLibrary = Join-Path $OutputDirectory 'MultiAppPopupCache.dll'
+& (Join-Path $PSScriptRoot 'build\Build-PopupReader.ps1') -SourcePath (Join-Path $readerSource 'MultiAppPopupCache.c') -OutputPath $readerLibrary -NativeCompilerCache $NativeCompilerCache
 $payload = Join-Path $nativeOutput 'AdministratorPayload.exe'
 # Program's shared model/controller references remain available in this
 # assembly, but its normal UI Main is not the selected payload entry point.
-& $compiler @common /main:TaskbarSelect.AdministratorPayloadEntry "/out:$payload" @toolbarResources @sources @newSources
-if ($LASTEXITCODE -ne 0) { throw "Administrator managed payload compiler failed: $LASTEXITCODE" }
+Invoke-ManagedCompiler 'Administrator managed payload' ($common + @('/main:TaskbarSelect.AdministratorPayloadEntry', "/out:$payload") + $toolbarResources + $managedSources)
 $scheduledOutput = Join-Path $nativeOutput 'scheduled'
 $scheduledBootstrap = & (Join-Path $PSScriptRoot 'build\Build-AdministratorBootstrap.ps1') -PayloadPath $payload -OutputDirectory $scheduledOutput -NativeCompilerCache $NativeCompilerCache -ScheduledOnly
 if ($null -eq $scheduledBootstrap -or -not $scheduledBootstrap.ScheduledOnly -or -not $scheduledBootstrap.BootstrapPath) { throw 'The dedicated scheduled administrator entry did not produce its verified role.' }
 $bootstrap = & (Join-Path $PSScriptRoot 'build\Build-AdministratorBootstrap.ps1') -PayloadPath $payload -OutputDirectory $nativeOutput -NativeCompilerCache $NativeCompilerCache -ScheduledBootstrapPath $scheduledBootstrap.BootstrapPath
 if ($null -eq $bootstrap -or -not $bootstrap.BootstrapPath -or -not $bootstrap.PayloadHashPath) { throw 'Native administrator bootstrap did not produce verified embedded resources.' }
-& $compiler @common /main:TaskbarSelect.Program "/out:$output" ("/resource:$($bootstrap.BootstrapPath),TaskbarSelect.AdministratorBootstrap") ("/resource:$($bootstrap.PayloadHashPath),TaskbarSelect.AdministratorPayloadHash") @toolbarResources @sources @newSources
-if ($LASTEXITCODE -ne 0) { throw "Normal application compiler failed: $LASTEXITCODE" }
+$appArguments = @('/main:TaskbarSelect.Program', "/out:$output",
+    "/resource:$($bootstrap.BootstrapPath),TaskbarSelect.AdministratorBootstrap",
+    "/resource:$($bootstrap.PayloadHashPath),TaskbarSelect.AdministratorPayloadHash")
+Invoke-ManagedCompiler 'Normal application' ($common + $appArguments + $toolbarResources + $managedSources)
 Get-Item -LiteralPath $output | Select-Object FullName, Length
