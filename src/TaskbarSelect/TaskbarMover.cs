@@ -207,7 +207,16 @@ namespace TaskbarSelect
         internal bool Enabled
         {
             get { return enabled && ActionAllowed; }
-            set { bool changed = enabled != value; enabled = value; if (!value && timer != null) { if (changed && movement.Busy && !shelfMovement) CancelPending(); else StopProcessing(); } }
+            set {
+                bool changed = enabled != value;
+                enabled = value;
+                if (value) return;
+                settingsRestoreGesture = null;
+                if (timer != null) {
+                    if (changed && movement.Busy && !shelfMovement) CancelPending();
+                    else StopProcessing();
+                }
+            }
         }
         internal List<AppRule> ExcludedApps = new List<AppRule>();
         bool allowMovingFullscreenApps;
@@ -272,7 +281,11 @@ namespace TaskbarSelect
         Native.MonitorInfo movementSource, movementDestination;
         bool movementTopology;
         sealed class MovementInterruptedException : Exception { }
-        internal void CancelPending() { movement.Cancel(); StopProcessing(); fullscreenObservation.Stop(); observedFullscreen = null; }
+        internal void CancelPending()
+        {
+            settingsRestoreGesture = null;
+            movement.Cancel(); StopProcessing(); fullscreenObservation.Stop(); observedFullscreen = null;
+        }
         internal bool MovementBusy { get { return movement.Busy || minimizeAction.Pending; } }
         internal bool Undo()
         {
@@ -413,6 +426,23 @@ namespace TaskbarSelect
         bool BoundedPlacement(IntPtr window, ref WindowHistory.Placement placement)
         {
             EnsureMovementCurrent();
+            var form = SettingsForm.IsSettingsWindow(window) && IsIconic(window) ? Control.FromHandle(window) as SettingsForm : null;
+            if (form != null && !form.InvokeRequired && (placement.ShowCommand == 1 || placement.ShowCommand == 3 ||
+                placement.ShowCommand == 4 || placement.ShowCommand == 9)) {
+                Native.Rect bounds;
+                if (!FullscreenMovePolicy.TryRestoreBounds(placement.NormalPosition, undoMovement ? movementSource : movementDestination,
+                    false, out bounds)) return false;
+                // WinForms reapplies its own bounds during restore. Keep them in sync
+                // with Windows for both a move and an Undo of a re-minimized window.
+                var previous = form.RestoreBounds;
+                form.Bounds = System.Drawing.Rectangle.FromLTRB(bounds.Left, bounds.Top, bounds.Right, bounds.Bottom);
+                var restore = placement;
+                // The move requests focus after landing. Avoid a second activation
+                // half-way through a normal restore.
+                if (!undoMovement && restore.ShowCommand == 1) restore.ShowCommand = 4;
+                try { return WindowHistory.SetWindowPlacement(window, ref restore); }
+                finally { if (SettingsForm.IsSettingsWindow(window) && IsIconic(window)) form.Bounds = previous; }
+            }
             return AcceptNativeResult(WindowMoveWorker.Placement(window, movementBefore.Process, movementBefore.ProcessStarted,
                 placement, movement.Deadline, MovementCurrent));
         }
@@ -612,6 +642,7 @@ namespace TaskbarSelect
             MouseData input = (MouseData)Marshal.PtrToStructure(data, typeof(MouseData));
             if (input.ExtraInfo == TaskbarInput.ReplayTag) return CallNextHookEx(mouseHook, code, message, data);
             int pointerMessage = message.ToInt32();
+            if (pointerMessage >= LeftButtonDown && pointerMessage <= 0x020E) settingsRestoreGesture = null;
             if (deferredClick != null) {
                 if (pointerMessage == LeftButtonDown || pointerMessage == 0x204 || pointerMessage == 0x207 || pointerMessage == 0x20B)
                     AbortDeferredClick();
@@ -675,6 +706,8 @@ namespace TaskbarSelect
                     if (click != pending) return next;
                     if (pending.MinimizedThumbnail.Release(hit, releaseMonitor, validInput, input.Time, MainThumbnailInputVersion())) {
                         click.ReleasedAt = DateTime.UtcNow;
+                        var card = pending.MinimizedThumbnail.Card;
+                        ArmSettingsRestore(card.Window, card.Owner, card.Started, releaseMonitor, input);
                         TraceGroupedQa("preview-minimized-card-released");
                     } else {
                         TraceGroupedQa("preview-minimized-card-release-rejected");
@@ -711,6 +744,7 @@ namespace TaskbarSelect
                     }
                     click.PreviewReleasePoint = input.Position;
                 }
+                if (!click.PreviewOnly) ArmSettingsIconRestore(click, input);
                 click.ReleasedAt = DateTime.UtcNow;
                 if (click.NativeSelection != null) {
                     click.NativeSelection.Release(input.Time, samePopupRelease);
@@ -852,6 +886,75 @@ namespace TaskbarSelect
                 GetAncestor(card.Window, GaRoot) == card.Window &&
                 GetWindowThreadProcessId(card.Window, out process) == card.Thread && process == card.Owner &&
                 NativeProcessIdentity.Started(process) == card.Started;
+        }
+
+        sealed class SettingsRestoreGesture
+        {
+            internal IntPtr Window, Source, Destination, OriginalForeground;
+            internal uint Process, UpTime;
+            internal long Started;
+            internal Point ReleasePoint;
+        }
+
+        SettingsRestoreGesture settingsRestoreGesture;
+
+        internal static bool IsSingleSettingsIcon(TaskbarTargets.Target icon)
+        {
+            uint process;
+            return icon != null && icon.Button != null && !icon.Button.Grouped &&
+                icon.Windows != null && icon.Windows.Length == 1 && SettingsForm.IsSettingsWindow(icon.Window) &&
+                GetWindowThreadProcessId(icon.Window, out process) != 0 && process == icon.Process &&
+                process == NativeProcessIdentity.Current.Process;
+        }
+
+        void ArmSettingsIconRestore(Click candidate, MouseData input)
+        {
+            var probe = candidate.Verification;
+            var icon = probe != null && probe.Complete ? probe.Result : candidate.Origin;
+            if (!IsSingleSettingsIcon(icon) || candidate.ReleasedAt != DateTime.MinValue ||
+                !candidate.NativeGesture || !TaskbarNativeSelection.IsPhysicalPointer(input.Flags) ||
+                !TaskbarNativeSelection.IsFreshGesture(candidate.NativeDownTime, input.Time) || ModifiedClick() ||
+                TaskbarInput.IsDrag(candidate.Position, input.Position, SystemInformation.DragSize) ||
+                GetAncestor(WindowFromPoint(input.Position), GaRoot) != icon.Taskbar ||
+                MonitorFromPoint(input.Position, MonitorDefaultNearest) != candidate.TargetMonitor) return;
+            var release = targets.Find(icon.Taskbar, input.Position);
+            if (IsSingleSettingsIcon(release) && TaskbarTargets.SameButton(icon, release)) {
+                // Ordinary taskbar resolution does not populate ProcessStarted.
+                // The exact HWND is owned by this process, whose lifetime is known.
+                ArmSettingsRestore(icon.Window, icon.Process, NativeProcessIdentity.Current.Started, candidate.TargetMonitor, input);
+            }
+        }
+
+        void ArmSettingsRestore(IntPtr window, uint process, long started, IntPtr destination, MouseData input)
+        {
+            if (!SettingsForm.IsSettingsWindow(window) || started <= 0 || !IsIconic(window) || !ActionAllowed || MovementBusy) return;
+            IntPtr source = Native.MonitorFromWindow(window, MonitorDefaultNearest);
+            if (source == IntPtr.Zero || destination == IntPtr.Zero || source == destination) return;
+            settingsRestoreGesture = new SettingsRestoreGesture { Window = window, Source = source, Destination = destination,
+                Process = process, Started = started, UpTime = input.Time, ReleasePoint = input.Position,
+                OriginalForeground = foregroundWindow() };
+        }
+
+        // Only Settings can consume this proof, while the native restore is still pending.
+        internal bool TryTakeSettingsRestoreTarget(IntPtr window, out IntPtr monitor)
+        {
+            monitor = IntPtr.Zero;
+            var gesture = settingsRestoreGesture;
+            if (gesture == null || gesture.Window != window) return false;
+            settingsRestoreGesture = null;
+            uint process, lastInput = NativeTaskbar.InputTime();
+            var current = foregroundWindow();
+            if (current != IntPtr.Zero && current != gesture.OriginalForeground && current != window &&
+                !IsTaskbar(current) && !IsTaskbarPreviewWindow(current)) return false;
+            if (!Enabled || !ActionAllowed || MovementBusy || ModifiedClick() ||
+                unchecked((uint)Environment.TickCount - gesture.UpTime) > 250 || lastInput == 0 ||
+                unchecked((int)(lastInput - gesture.UpTime)) > 0 || !SettingsForm.IsSettingsWindow(window) || !IsIconic(window) ||
+                GetWindowThreadProcessId(window, out process) == 0 || process != gesture.Process ||
+                NativeProcessIdentity.Started(process) != gesture.Started || IsExcluded(window) ||
+                Native.MonitorFromWindow(window, MonitorDefaultNearest) != gesture.Source ||
+                MonitorFromPoint(gesture.ReleasePoint, MonitorDefaultNearest) != gesture.Destination) return false;
+            monitor = gesture.Destination;
+            return true;
         }
 
         void TrackHover(Point point)
@@ -1794,17 +1897,9 @@ namespace TaskbarSelect
             bool wasMaximized = IsZoomed(window);
             bool shouldBeMaximized = wasMaximized;
             if (wasMinimized || wasMaximized) {
-                var placement = before.Placement;
+                Native.Rect normalScreen;
+                var placement = MapRestorePlacement(window, before.Placement, source, target, out normalScreen);
                 shouldBeMaximized = placement.ShowCommand == 3;
-                // WINDOWPLACEMENT uses workspace coordinates for ordinary app windows.
-                // Preserve restore bounds while relocating a maximized window intact.
-                var normal = placement.NormalPosition;
-                Offset(ref normal, source.Work.Left - source.Monitor.Left, source.Work.Top - source.Monitor.Top);
-                normal = MapWindow(normal, source.Work, target.Work);
-                var normalScreen = normal;
-                Offset(ref normal, target.Monitor.Left - target.Work.Left, target.Monitor.Top - target.Work.Top);
-                placement.NormalPosition = normal;
-                placement.MaxPosition = new WindowHistory.Point { X = -1, Y = -1 };
                 if (!wasMinimized) {
                     if (!PositionWindow(window, IntPtr.Zero, target.Work.Left, target.Work.Top,
                         target.Work.Right - target.Work.Left, target.Work.Bottom - target.Work.Top,
@@ -1866,6 +1961,65 @@ namespace TaskbarSelect
             // Explorer's activation usually carried through the nonactivating move.
             if (!fromTaskbar || foregroundWindow() != window) FocusWindow(window);
             return true;
+        }
+
+        WindowHistory.Placement MapRestorePlacement(IntPtr window, WindowHistory.Placement placement, Native.MonitorInfo source,
+            Native.MonitorInfo target, out Native.Rect normalScreen)
+        {
+            // WINDOWPLACEMENT uses workspace coordinates for ordinary app windows.
+            var normal = placement.NormalPosition;
+            Offset(ref normal, source.Work.Left - source.Monitor.Left, source.Work.Top - source.Monitor.Top);
+            normalScreen = MapWindow(normal, source.Work, target.Work);
+            var settings = SettingsForm.IsSettingsWindow(window) && IsIconic(window) ? Control.FromHandle(window) as SettingsForm : null;
+            if (settings != null && !settings.InvokeRequired) {
+                var minimum = settings.MinimumSize;
+                if (normalScreen.Right - normalScreen.Left < minimum.Width || normalScreen.Bottom - normalScreen.Top < minimum.Height) {
+                    normalScreen.Right = Math.Max(normalScreen.Right, normalScreen.Left + minimum.Width);
+                    normalScreen.Bottom = Math.Max(normalScreen.Bottom, normalScreen.Top + minimum.Height);
+                    Native.Rect fitted;
+                    if (TryFitMovedWindow(normalScreen, normalScreen, target.Work, out fitted)) normalScreen = fitted;
+                }
+            }
+            normal = normalScreen;
+            Offset(ref normal, target.Monitor.Left - target.Work.Left, target.Monitor.Top - target.Work.Top);
+            placement.NormalPosition = normal;
+            placement.MaxPosition = new WindowHistory.Point { X = -1, Y = -1 };
+            return placement;
+        }
+
+        // Explorer is already restoring this exact Settings window. Stage its restore
+        // rectangle while iconic, leaving foreground and show state to Explorer.
+        internal void StageSettingsRestore(SettingsForm form, IntPtr destination)
+        {
+            var window = form.Handle;
+            if (!SettingsForm.IsSettingsWindow(window) || form.InvokeRequired || !IsIconic(window)) return;
+            var before = MoveApi.Capture(window);
+            var target = new Native.MonitorInfo { Size = Marshal.SizeOf(typeof(Native.MonitorInfo)) };
+            if (before == null || !Native.GetMonitorInfo(destination, ref target) || before.Monitor.Device == target.Device) return;
+            Native.Rect normal;
+            var placement = MapRestorePlacement(window, before.Placement, before.Monitor, target, out normal);
+            var bounds = System.Drawing.Rectangle.FromLTRB(normal.Left, normal.Top, normal.Right, normal.Bottom);
+            var previous = form.RestoreBounds;
+            bool maximized = placement.ShowCommand == 3;
+            placement.ShowCommand = 7; // SW_SHOWMINNOACTIVE
+            form.Bounds = bounds;
+            if (!WindowHistory.SetWindowPlacement(window, ref placement)) { form.Bounds = previous; return; }
+            StopProcessing();
+            form.ExpectNativeRestore(bounds, maximized, before.Monitor, target, delegate {
+                if (disposed || !SettingsForm.IsSettingsWindow(window)) return;
+                var current = WindowHistory.ReadPlacement(window);
+                if (IsIconic(window) && current.HasValue && AreaPolicy.Equal(current.Value.NormalPosition, placement.NormalPosition)) {
+                    // Windows abandoned this restore. Revert only our still-pending placement.
+                    var rollback = before.Placement;
+                    rollback.ShowCommand = 7;
+                    form.Bounds = previous;
+                    if (WindowHistory.SetWindowPlacement(window, ref rollback)) return;
+                    form.Bounds = bounds;
+                }
+                history.Remember(before);
+                lastMove = null;
+                LastStatus = "Moved Settings to the selected monitor";
+            });
         }
 
         bool PositionOrdinaryWindow(IntPtr window, Native.Rect bounds, WindowHistory.Entry before)

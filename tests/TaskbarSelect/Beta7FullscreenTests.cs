@@ -48,7 +48,7 @@ namespace TaskbarSelect
             } catch (Exception error) { Console.Error.WriteLine("FAIL after " + count + ": " + error); return 1; }
         }
         internal static void RunFeatureChecks(Action<bool, string> check)
-        { SettingsAndPolicy(check); BindingTransactions(check); Layout(check); OwnWindowShortcuts(check); OwnedMoves(check); MinimizedFullscreenTests.Run(check); }
+        { SettingsAndPolicy(check); BindingTransactions(check); Layout(check); OwnWindowShortcuts(check); TaskbarNativeSelectionTests.RunSettingsRestoreAuthorization(check); OwnedMoves(check); MinimizedFullscreenTests.Run(check); }
         static void SettingsAndPolicy(Action<bool, string> check)
         {
             var legacy = new JavaScriptSerializer().Deserialize<Settings>("{\"HiddenIdentities\":[]}");
@@ -313,6 +313,7 @@ namespace TaskbarSelect
                         }
                         check(focusCalls == 4 && ForegroundIsNotFixture(), mode + ": all four focus requests are injected and no fixture becomes real foreground; focusCalls=" + focusCalls +
                             "; actualHWND=" + GetForegroundWindow().ToInt64() + "; ownedHWND=" + form.Handle.ToInt64());
+                        CheckMinimizedSettingsShelfMove(form, mover, source, target, maximized, check, mode);
                     }
                 } finally { DisposeControllerFixtures(controller); }
             }
@@ -320,6 +321,67 @@ namespace TaskbarSelect
             check(ForegroundIsNotFixture(), "Own settings and helper fixtures never become actual desktop foreground");
             check(WindowMoveWorker.ActiveHelpers == helpers && WindowMoveWorker.UncertainHelpers == 0, "Own settings fixtures leave no movement helpers running");
             check((File.Exists(Program.ConfigPath) ? File.ReadAllText(Program.ConfigPath) : null) == before, "Own settings shortcut tests do not write profile data");
+        }
+        sealed class RestoreMonitorTrace : NativeWindow, IDisposable
+        {
+            readonly IntPtr source, destination;
+            readonly Size minimizedSize = SystemInformation.MinimizedWindowSize;
+            internal bool SawSource, SawDestination;
+
+            internal RestoreMonitorTrace(IntPtr window, IntPtr source, IntPtr destination)
+            {
+                this.source = source; this.destination = destination;
+                AssignHandle(window);
+            }
+
+            protected override void WndProc(ref Message message)
+            {
+                // WinForms can move the HWND again inside the original position-change
+                // handler. Observe each committed rectangle before calling into it.
+                if (message.Msg == 0x0047 && !IsIconic(Handle)) {
+                    Native.Rect bounds;
+                    if (Native.GetWindowRect(Handle, out bounds) && bounds.Right - bounds.Left > minimizedSize.Width &&
+                        bounds.Bottom - bounds.Top > minimizedSize.Height) {
+                        var monitor = Native.MonitorFromWindow(Handle, 2);
+                        if (monitor == source) SawSource = true;
+                        if (monitor == destination) SawDestination = true;
+                    }
+                }
+                base.WndProc(ref message);
+            }
+            public void Dispose() { ReleaseHandle(); }
+        }
+        static void CheckMinimizedSettingsShelfMove(SettingsForm form, TaskbarMover mover, Monitor source, Monitor target,
+            bool maximized, Action<bool, string> check, string mode)
+        {
+            mode += "/minimized Ghost Bar move";
+            IntPtr handle = form.Handle;
+            var before = WindowHistory.Capture(handle);
+            check(before != null && !mover.CanUndo, mode + ": fixture starts with readable placement and empty Undo history");
+            ShowWindow(handle, 7); // SW_SHOWMINNOACTIVE
+            Application.DoEvents();
+            ShelfWindow selected;
+            check(IsIconic(handle) && Native.MonitorFromWindow(handle, 2) == source.Handle, mode + ": begins minimized on the source");
+            check(WindowShelfCatalog.TryReadWindow(handle, true, out selected), mode + ": minimized Settings window is selectable");
+            using (var trace = new RestoreMonitorTrace(handle, source.Handle, target.Handle)) {
+                check(mover.MoveFromShelf(selected, DisplayFor(target)), mode + ": move accepted; " + mover.LastStatus);
+                Application.DoEvents();
+                check(trace.SawDestination && !trace.SawSource, mode + ": restored directly on destination; saw destination=" +
+                    trace.SawDestination + ", saw live source=" + trace.SawSource);
+            }
+            check(!IsIconic(handle) && IsZoomed(handle) == maximized && Native.MonitorFromWindow(handle, 2) == target.Handle &&
+                mover.CanUndo, mode + ": arrived in the expected state with Undo available");
+            if (maximized) {
+                var destination = WindowHistory.ReadPlacement(handle);
+                WithoutActivation(handle, delegate { return ShowWindow(handle, 9); });
+                Application.DoEvents();
+                var floating = WindowHistory.ReadPlacement(handle);
+                check(!IsZoomed(handle) && !IsIconic(handle) && Native.MonitorFromWindow(handle, 2) == target.Handle &&
+                    destination.HasValue && floating.HasValue && AreaPolicy.Equal(destination.Value.NormalPosition, floating.Value.NormalPosition) &&
+                    mover.CanUndo, mode + ": restoring to normal uses the destination's saved floating bounds and retains Undo");
+            }
+            CheckOwnUndo(form, mover, before, maximized, mode + "/Undo", check);
+            check(!mover.CanUndo, mode + ": one Undo consumed the move");
         }
         static void CheckOwnUndo(Form form, TaskbarMover mover, WindowHistory.Entry expected, bool maximized, string stage, Action<bool, string> check)
         {

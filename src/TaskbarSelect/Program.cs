@@ -174,7 +174,7 @@ namespace TaskbarSelect
         {
             DesktopRuntime = installDesktopHooks;
             Mover = installDesktopHooks ? new TaskbarMover() : new TaskbarMover(new TaskbarTargets(), TaskbarInput.Replay, TaskbarMover.ForegroundWindow, false);
-            Mover.MainThumbnailCardAt = point => nativeThumbnailPeek == null ? null : nativeThumbnailPeek.MoveCardAt(point);
+            Mover.MainThumbnailCardAt = point => nativeThumbnailPeek == null ? null : nativeThumbnailPeek.CardAt(point);
             Mover.MainThumbnailInputVersion = () => nativeThumbnailPeek == null ? -1 : nativeThumbnailPeek.InteractionVersion;
             Mover.ControllerActionGate = delegate { return !disposed && !exitPreparing && !LayoutRecoveryPending; };
             Mover.ControllerActionStarting = delegate { CancelSnapInput(); if (!ownedSnapDispatch) InvalidateOwnedSnapCycle(); };

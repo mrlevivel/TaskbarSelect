@@ -4,6 +4,7 @@ using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.Linq;
 using System.Reflection;
+using System.Runtime.InteropServices;
 using System.Threading.Tasks;
 using System.Windows.Forms;
 
@@ -603,6 +604,63 @@ namespace TaskbarSelect
         internal bool TaskbarIdentityReady { get; private set; }
         IntPtr taskbarIdentityWindow;
         static IntPtr settingsTaskbarWindow;
+        NativeRestore nativeRestore;
+
+        sealed class NativeRestore
+        {
+            internal Rectangle Normal;
+            internal bool Maximized;
+            internal Native.MonitorInfo Source, Destination;
+            internal Action Finish;
+            internal bool PositionChecked;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        struct WindowPosition
+        {
+            internal IntPtr Window, InsertAfter;
+            internal int X, Y, Width, Height;
+            internal uint Flags;
+        }
+
+        internal void ExpectNativeRestore(Rectangle normal, bool maximized, Native.MonitorInfo source, Native.MonitorInfo destination, Action finish)
+        {
+            var expected = new NativeRestore { Normal = normal, Maximized = maximized, Source = source, Destination = destination, Finish = finish };
+            nativeRestore = expected;
+            // The restore messages precede the next posted UI callback. Expire the
+            // override if Windows abandons the restore without committing a position.
+            BeginInvoke(new MethodInvoker(delegate { if (nativeRestore == expected) FinishNativeRestore(); }));
+        }
+
+        void FinishNativeRestore()
+        {
+            var expected = nativeRestore;
+            nativeRestore = null;
+            expected.Finish();
+        }
+
+        void AdjustNativeRestore(IntPtr data)
+        {
+            var expected = nativeRestore;
+            if (expected.PositionChecked || data == IntPtr.Zero || WindowStateNative.IsMinimized(Handle)) return;
+            var pos = (WindowPosition)Marshal.PtrToStructure(data, typeof(WindowPosition));
+            if (pos.Window != Handle || (pos.Flags & 3) != 0 || pos.Width <= 0 || pos.Height <= 0) return;
+            expected.PositionChecked = true;
+            // Explorer can compute its first visible rectangle before WM_QUERYOPEN.
+            // Correct only a proposal still on the original screen.
+            if (Screen.FromRectangle(new Rectangle(pos.X, pos.Y, pos.Width, pos.Height)).DeviceName != expected.Source.Device) return;
+            if (expected.Maximized) {
+                var from = expected.Source.Work;
+                var to = expected.Destination.Work;
+                pos.X += to.Left - from.Left; pos.Y += to.Top - from.Top;
+                pos.Width += (to.Right - to.Left) - (from.Right - from.Left);
+                pos.Height += (to.Bottom - to.Top) - (from.Bottom - from.Top);
+            } else {
+                pos.X = expected.Normal.Left; pos.Y = expected.Normal.Top;
+                pos.Width = expected.Normal.Width; pos.Height = expected.Normal.Height;
+            }
+            Marshal.StructureToPtr(pos, data, false);
+        }
 
         internal static bool IsSettingsWindow(IntPtr window)
         {
@@ -620,6 +678,7 @@ namespace TaskbarSelect
 
         protected override void OnHandleDestroyed(EventArgs e)
         {
+            nativeRestore = null;
             // Release the shell property while this HWND is still owned by us;
             // recreation installs the same profile identity on the new handle.
             System.Threading.Interlocked.CompareExchange(ref settingsTaskbarWindow, IntPtr.Zero, taskbarIdentityWindow);
@@ -631,11 +690,18 @@ namespace TaskbarSelect
 
         protected override void WndProc(ref Message message)
         {
+            IntPtr destination;
+            if (message.Msg == 0x0013 && controller != null &&
+                controller.Mover.TryTakeSettingsRestoreTarget(message.HWnd, out destination))
+                controller.Mover.StageSettingsRestore(this, destination);
             // Our own move/size loop shares the UI thread with the indicator.
             // Remove its surface before entering that loop rather than waiting
             // for the low-priority timer or queued accessibility events.
             if (message.Msg == 0x0231) ObserveFocusMoveSize(true);
             base.WndProc(ref message);
+            if (message.Msg == 0x0046 && nativeRestore != null) AdjustNativeRestore(message.LParam);
+            if (message.Msg == 0x0047 && nativeRestore != null && nativeRestore.PositionChecked &&
+                !WindowStateNative.IsMinimized(Handle)) FinishNativeRestore();
             if (message.Msg == 0x0232) ObserveFocusMoveSize(false);
         }
         protected override void OnSystemColorsChanged(EventArgs e)
