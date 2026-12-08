@@ -22,7 +22,6 @@ namespace TaskbarSelect
         internal IntPtr SelectionForeground;
         internal long SelectionTimestamp;
         internal ShelfSelectionOrigin SelectionOrigin;
-        internal bool SelectionHasFrozenPeek;
         public override string ToString() { return String.IsNullOrWhiteSpace(Title) ? (AppName ?? "Application") : Title; }
     }
 
@@ -1667,13 +1666,11 @@ namespace TaskbarSelect
                     selectedChooser.BeginFocusHandoff(current, current.SelectionForeground, clock.ElapsedMilliseconds) &&
                     Object.ReferenceEquals(chooser, selectedChooser)) heldChooser = selectedChooser;
                 if (heldChooser == null) Dismiss(); else focusHandoff = heldChooser;
-                current.SelectionHasFrozenPeek = heldChooser != null && heldChooser.HasFrozenFocusPeek;
                 latched = true;
                 accepted = move(current, destination);
             } finally {
                 if (!accepted && heldChooser != null && Object.ReferenceEquals(focusHandoff, heldChooser)) Dismiss();
                 current.SelectionForeground = IntPtr.Zero; current.SelectionTimestamp = 0; current.SelectionOrigin = ShelfSelectionOrigin.DirectIcon;
-                current.SelectionHasFrozenPeek = false;
             }
         }
         void CloseChooser()

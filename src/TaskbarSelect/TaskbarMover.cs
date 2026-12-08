@@ -105,6 +105,7 @@ namespace TaskbarSelect
             internal Func<IntPtr, WindowHistory.Entry> Capture = WindowHistory.Capture;
             internal MovePosition Position = SetWindowPos;
             internal MovePlacement Placement = WindowHistory.SetWindowPlacement;
+            internal Func<IntPtr, int, bool> ShowAsync = Native.ShowWindowAsync;
             internal Func<IntPtr, bool> Focus;
             internal Func<int> Modifiers = ModifierMask;
         }
@@ -451,7 +452,11 @@ namespace TaskbarSelect
                     System.Threading.Thread.Sleep(5);
                 }
                 return FocusWindow(window);
-            } catch (MovementInterruptedException) { return false; }
+            } catch (MovementInterruptedException) {
+                if (waitForRestore && !disposed && movement.Expired)
+                    LastStatus = "Restore requested, but focus could not be confirmed";
+                return false;
+            }
             finally { EndMovement(); }
         }
         bool FocusWindow(IntPtr window)
@@ -1612,7 +1617,7 @@ namespace TaskbarSelect
                 if (action == ShelfLocalAction.Minimize) {
                     bool restoreMaximized = IsZoomed(current.Handle);
                     if (!ActionAllowed) return false;
-                    bool minimized = Native.ShowWindowAsync(current.Handle, 6);
+                    bool minimized = MoveApi.ShowAsync(current.Handle, 6);
                     if (minimized) ShelfMinimizes.RecordSuccessfulMinimize(current, restoreMaximized);
                     LastStatus = minimized ? "Minimized window from the Ghost Bar" : "The selected window could not be minimized";
                     return minimized;
@@ -1621,35 +1626,23 @@ namespace TaskbarSelect
                 // restore bounds, applying cross-monitor sizing, or touching move history.
                 int restoreMode = ShelfMinimizes.RestoreMaximized(current, ExcludedApps) ? 3 : 9;
                 if (!ActionAllowed) return false;
-                bool coveredRestore = selected.SelectionHasFrozenPeek && selected.SelectionOrigin == ShelfSelectionOrigin.ChooserFocusInPlace &&
-                    Native.IsWindowVisible(current.Handle) && IsIconic(current.Handle) && !NativeProcessIdentity.RequiresAdministrator(current.Process);
-                bool queuedHide;
-                bool restored = RequestShelfRestore(current, restoreMode, coveredRestore, out queuedHide);
-                if (restored) {
-                    ShelfMinimizes.RequestedRestore(current);
-                    FocusFromShelf(current.Handle, queuedHide);
+                // The chooser owns the preview and outline throughout the handoff.
+                // Keep the real window selectable even if Windows refuses the restore.
+                if (!MoveApi.ShowAsync(current.Handle, restoreMode)) {
+                    LastStatus = "The selected window could not be restored";
+                    return false;
                 }
-                SetMoveStatus(restored, "Restored window from the Ghost Bar", "The selected window could not be restored");
-                return restored;
+                ShelfMinimizes.RequestedRestore(current);
+                bool focusInPlace = selected.SelectionOrigin == ShelfSelectionOrigin.ChooserFocusInPlace;
+                bool focusedAfterRestore = FocusFromShelf(current.Handle, focusInPlace);
+                bool accepted = !focusInPlace || focusedAfterRestore;
+                SetMoveStatus(accepted, focusInPlace ? "Restored and focused window from the Ghost Bar" :
+                    "Requested window restore from the Ghost Bar", "Restore requested, but focus could not be confirmed");
+                return accepted;
             }
             bool moved = MoveToMonitor(current.Handle, destination, current);
             SetMoveStatus(moved, "Moved window from the Ghost Bar", "The selected window could not be moved");
             return moved;
-        }
-
-        internal static bool RequestShelfRestore(ShelfWindow window, int mode, bool coveredRestore, out bool queuedHide)
-        {
-            // Queue both operations on the window's own thread, without a
-            // visibility poll or cancellation gap between them. Restoring an
-            // already hidden iconic window avoids the shell's rising motion.
-            queuedHide = coveredRestore && Native.ShowWindowAsync(window.Handle, 0); // SW_HIDE
-            if (Native.ShowWindowAsync(window.Handle, mode)) return true;
-            uint process;
-            // If only the first request was accepted, try once more to leave
-            // the same window restored, even if the hover has since ended.
-            return queuedHide && Native.GetWindowThreadProcessId(window.Handle, out process) != 0 &&
-                process == window.Process && NativeProcessIdentity.Started(process) == window.ProcessStarted &&
-                Native.ShowWindowAsync(window.Handle, mode);
         }
 
         internal bool MoveFocusedWindow(IntPtr foreground, Display display, int number)

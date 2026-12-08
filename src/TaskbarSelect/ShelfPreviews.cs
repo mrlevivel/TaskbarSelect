@@ -442,7 +442,6 @@ namespace TaskbarSelect
         internal bool KeepFocusHandoff(IntPtr foreground, long now)
         { return peek.KeepFocusHandoff(foreground, now); }
         internal bool FocusHandoffReady { get { return peek.FocusHandoffReady; } }
-        internal bool HasFrozenFocusPeek { get { return peek.HasFrozenImage; } }
         internal IFocusIndicatorHandoff FocusFrameHandoff { get { return peek; } }
         internal bool LocateSourceWindow { get { return locationOutline != null; } }
         internal ShelfPreviewChooser(List<ShelfWindow> windows, Display target, int dpi, int bottom, Bitmap icon,

@@ -26,6 +26,24 @@ internal static class PreviewReaderContractTests
         if (!condition) throw new InvalidOperationException(message);
     }
 
+    static void VerifyPackagedReader()
+    {
+        Require(ShellCards.Read(IntPtr.Zero).Length == 0, "An invalid popup must produce no cards");
+        bool guardCalled = false;
+        Require(!ShellCards.Invoke(IntPtr.Zero, Card(0, 101).Card, () =>
+        {
+            guardCalled = true;
+            return false;
+        }), "The native reader must reject invocation on an invalid popup");
+        Require(!guardCalled, "An invalid popup must never reach the invocation guard");
+
+        // Read cannot return a valid native allocation without a real popup. Exercise the
+        // production free binding with null to cover its export without inspecting a live popup.
+        var freeCards = typeof(ShellCards).GetMethod("FreeMultiAppCards", BindingFlags.NonPublic | BindingFlags.Static);
+        freeCards.Invoke(null, new object[] { IntPtr.Zero });
+        ShellCards.CloseThreadCache();
+    }
+
     [UnmanagedFunctionPointer(CallingConvention.Winapi)]
     delegate IntPtr WindowProcedure(IntPtr window, uint message, IntPtr wParam, IntPtr lParam);
 
@@ -153,6 +171,7 @@ internal static class PreviewReaderContractTests
 
     internal static void Main()
     {
+        VerifyPackagedReader();
         var first = Card(0, 101);
         var second = Card(100, 102);
         var frame = new PreviewTester.Frame

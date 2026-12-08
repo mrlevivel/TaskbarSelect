@@ -1753,11 +1753,11 @@ namespace TaskbarSelect
         {
             var displays = Native.Displays();
             var primary = displays.Find(display => display.Primary);
-            var shelfDisplay = displays.Find(display => !display.Primary);
-            if (primary == null || shelfDisplay == null) {
-                Console.WriteLine("SKIP: Ghost Bar focus in place needs two displays.");
+            if (primary == null) {
+                Console.WriteLine("SKIP: Ghost Bar focus in place needs a primary display.");
                 return;
             }
+            var shelfDisplay = displays.Find(display => !display.Primary) ?? primary;
             var bounds = new Rectangle(primary.X + 80, primary.Y + 80, 360, 260);
             using (var window = new ShelfMovementFixture { Text = "Owned Ghost Bar focus in place fixture", Opacity = 0,
                 StartPosition = FormStartPosition.Manual, Bounds = bounds })
@@ -1778,17 +1778,52 @@ namespace TaskbarSelect
                 IntPtr monitor = Native.MonitorFromWindow(window.Handle, 2);
                 Native.MonitorInfo source, destination;
                 Assert(Native.TryMonitor(primary.Device, out source) && Native.TryMonitor(shelfDisplay.Device, out destination) &&
-                    !TaskbarMover.ReturnPlacement.SameMonitor(source, destination), "The source and Ghost Bar are on different displays");
+                    TaskbarMover.ReturnPlacement.SameMonitor(source, destination) == shelfDisplay.Primary,
+                    "The fixture uses a different Ghost Bar display when one is available");
                 Assert(mover.MoveFromShelf(selected, shelfDisplay) && (focusRequests == 1 || TaskbarMover.ForegroundWindow() == window.Handle) &&
                     window.Bounds == bounds && Native.MonitorFromWindow(window.Handle, 2) == monitor && !mover.CanUndo,
                     "Right-click focus reaches the owned window on its primary source monitor without moving or adding Undo");
+                Assert(Native.ShowWindowAsync(window.Handle, 7), "Owned fixture accepts a native minimize before refusing restore");
+                WaitFor(delegate { return ShelfPlacement(window.Handle).ShowCommand == 2; });
+                var nativeShow = mover.MoveApi.ShowAsync;
+                var commands = new List<int>();
+                int focusBeforeRefusal = focusRequests;
+                mover.MoveApi.ShowAsync = delegate(IntPtr handle, int command) {
+                    Assert(handle == window.Handle, "Restore refusal fixture addresses only its own window");
+                    commands.Add(command);
+                    return false;
+                };
+                bool refused = !mover.MoveFromShelf(selected, shelfDisplay);
+                Assert(refused && commands.SequenceEqual(new[] { 9 }) &&
+                    mover.LastStatus == "The selected window could not be restored" && focusRequests == focusBeforeRefusal,
+                    "A refused Ghost Bar restore sends only SW_RESTORE and cannot claim focus (commands=" +
+                    String.Join(",", commands) + ", status=" + mover.LastStatus + ", focus calls=" +
+                    (focusRequests - focusBeforeRefusal) + ")");
+                ShelfWindow stillListed;
+                Assert(Native.IsWindowVisible(window.Handle) && ShelfPlacement(window.Handle).ShowCommand == 2 &&
+                    WindowShelfCatalog.TryReadWindow(window.Handle, out stillListed) &&
+                    WindowShelfPolicy.SameWindow(selected, stillListed) && !mover.CanUndo,
+                    "A refused restore leaves the same minimized app selectable for another attempt");
+                commands.Clear();
+                mover.MoveApi.ShowAsync = delegate(IntPtr handle, int command) { commands.Add(command); return true; };
+                Assert(!mover.MoveFromShelf(selected, shelfDisplay) && commands.SequenceEqual(new[] { 9 }) &&
+                    mover.LastStatus == "Restore requested, but focus could not be confirmed" && focusRequests == focusBeforeRefusal &&
+                    ShelfPlacement(window.Handle).ShowCommand == 2 && Native.IsWindowVisible(window.Handle),
+                    "A queued restore that never takes effect times out without hiding or focusing the window");
+                mover.MoveApi.ShowAsync = nativeShow;
+                var normalFocus = mover.MoveApi.Focus;
+                mover.MoveApi.Focus = delegate { return false; };
+                Assert(!mover.MoveFromShelf(selected, shelfDisplay) && window.WindowState != FormWindowState.Minimized &&
+                    Native.IsWindowVisible(window.Handle) && mover.LastStatus == "Restore requested, but focus could not be confirmed",
+                    "An accepted restore with refused focus leaves the app visible and reports the actual outcome");
+                mover.MoveApi.Focus = normalFocus;
                 foreach (bool maximized in new[] { false, true }) {
                     window.WindowState = maximized ? FormWindowState.Maximized : FormWindowState.Normal;
                     Application.DoEvents();
                     var before = ShelfPlacement(window.Handle);
-                    window.WindowState = FormWindowState.Minimized;
-                    Application.DoEvents();
-                    Assert(mover.MoveFromShelf(selected, shelfDisplay), "Focus in place accepts a minimized window on another monitor");
+                    Assert(Native.ShowWindowAsync(window.Handle, 7), "Owned focus-in-place fixture accepts native minimize");
+                    WaitFor(delegate { return ShelfPlacement(window.Handle).ShowCommand == 2; });
+                    Assert(mover.MoveFromShelf(selected, shelfDisplay), "Focus in place accepts a minimized window on its source monitor");
                     WaitFor(delegate { return window.WindowState == (maximized ? FormWindowState.Maximized : FormWindowState.Normal); });
                     var after = ShelfPlacement(window.Handle);
                     Assert(Native.MonitorFromWindow(window.Handle, 2) == monitor &&
@@ -3755,6 +3790,7 @@ namespace TaskbarSelect
                 ShelfPeekChecks();
                 WindowShelfMoveChecks();
                 WindowShelfLocalActionChecks();
+                ShelfFocusInPlaceChecks();
                 WindowHistoryStateChecks();
                 WindowShelfRestoreChecks();
                 AppActionsLayoutChecks();
