@@ -10,8 +10,8 @@ using System.Windows.Forms;
 
 namespace TaskbarSelect
 {
-    // Hidden owned HWNDs only. No Explorer UIA, desktop hooks, input, real
-    // focus requests, helper launches, profile writes or Startup operations.
+    // The ordinary suite uses hidden HWNDs. The focused native thumbnail
+    // check shows only its own fixtures without activation or desktop hooks.
     internal static class SettingsTaskbarIdentityTests
     {
         const string TestPrefix = "TaskbarSelect.Test.";
@@ -79,6 +79,97 @@ namespace TaskbarSelect
             Profiles(check);
             OwnedProperties(check);
             ActualSettingsHandles(check);
+        }
+
+        internal static void RunNativeThumbnail(Action<bool, string> check)
+        {
+            var controller = new Controller(false) { Settings = new Settings(), Enabled = false,
+                Displays = new List<Display>(), Bars = new List<Bar>() };
+            var foreground = TaskbarMover.ForegroundWindow();
+            var pointer = Cursor.Position;
+            IntPtr settingsHandle = IntPtr.Zero, helperHandle = IntPtr.Zero;
+            PreviewTester.Match settingsMatch;
+            var rules = new List<AppRule>();
+            Func<string, bool> excluded = key => AppCatalog.Matches(rules, key);
+            try {
+                using (var reader = new PreviewTester(integrated: true, appExcluded: excluded))
+                using (var settings = new SettingsForm(controller))
+                using (var helper = new Form { ShowInTaskbar = true }) {
+                    string caption = "Taskbar Select native thumbnail fixture " + Guid.NewGuid().ToString("N");
+                    settings.Text = caption;
+                    helper.Text = caption + " helper";
+                    settingsHandle = ShowOwnedWithoutActivation(settings, check);
+                    helperHandle = ShowOwnedWithoutActivation(helper, check);
+                    check(settings.TaskbarIdentityReady && WindowAppIdentity.Read(settingsHandle) == SettingsTaskbarIdentity.CurrentId &&
+                        WindowAppIdentity.Read(helperHandle) == "", "Only the actual Settings HWND has the current explicit app identity");
+
+                    settingsMatch = NativeMatch(reader, caption);
+                    var helperMatch = NativeMatch(reader, helper.Text);
+                    check(settingsMatch.Window == settingsHandle && settingsMatch.Owner == GetCurrentProcessId() &&
+                        settingsMatch.Thread != 0 && settingsMatch.Started > 0,
+                        "The native reader resolves the real Settings card to its exact live HWND, PID and thread");
+                    check(helperMatch.Window == helperHandle && helperMatch.Owner == GetCurrentProcessId() &&
+                        !PreviewTester.EligibleForIntegration(helperMatch, excluded, false),
+                        "A different task-switchable window from the same process is resolved but ineligible");
+                    check(PreviewTester.EligibleForIntegration(settingsMatch, excluded, false),
+                        "The first Settings card can show an integrated native peek");
+                    ShelfWindow source;
+                    check(WindowShelfCatalog.TryReadWindow(settingsMatch.Window, true, out source) &&
+                        source.Handle == settingsHandle && source.Process == settingsMatch.Owner &&
+                        source.ProcessStarted == settingsMatch.Started && source.AppKey == settingsMatch.AppKey,
+                        "The native peek also resolves the matched Settings HWND as the exact same source");
+
+                    var frame = new PreviewTester.Frame { Bounds = settingsMatch.Card.Outer, Items = new[] { settingsMatch } };
+                    var point = new NativeTaskbar.Pixel { X = 16, Y = 16 };
+                    check(PreviewTester.Pick(frame, point, requireInvoke: true) == settingsMatch,
+                        "A native Settings card with the Explorer activation action is eligible for right-click selection");
+
+                    rules.Add(new AppRule { Key = settingsMatch.AppKey });
+                    check(!PreviewTester.EligibleForIntegration(settingsMatch, excluded, false),
+                        "An app exclusion immediately rejects the already-mapped Settings card");
+                    rules.Clear();
+                    check(PreviewTester.EligibleForIntegration(settingsMatch, excluded, false),
+                        "Removing the exclusion restores Settings eligibility");
+                }
+                check(!Native.IsWindow(settingsHandle) && !Native.IsWindow(helperHandle),
+                    "The native thumbnail check destroys both owned fixtures");
+                check(!SettingsForm.IsSettingsWindow(settingsHandle) && !PreviewTester.EligibleForIntegration(settingsMatch, excluded, false),
+                    "A cached Settings match loses eligibility when its HWND is destroyed");
+                check(TaskbarMover.ForegroundWindow() == foreground && Cursor.Position == pointer,
+                    "The native thumbnail check leaves the foreground window and pointer unchanged");
+            } finally {
+                // Controller.Dispose restores global taskbars. Release only the
+                // components constructed for this hook-free controller.
+                controller.Mover.Dispose(); controller.UndoShortcut.Dispose();
+                foreach (GlobalShortcut binding in controller.MonitorShortcuts.Concat(controller.ActionShortcuts).Concat(controller.NavigationShortcuts)) binding.Dispose();
+            }
+        }
+
+        static IntPtr ShowOwnedWithoutActivation(Form form, Action<bool, string> check)
+        {
+            IntPtr window = form.Handle;
+            uint process;
+            check(Native.GetWindowThreadProcessId(window, out process) != 0 && process == GetCurrentProcessId(),
+                "Show only the exact owned test HWND");
+            check(Native.ShowWindowAsync(window, 4), "Queue a nonactivating show for the owned HWND");
+            var clock = System.Diagnostics.Stopwatch.StartNew();
+            while (!Native.IsWindowVisible(window) && clock.ElapsedMilliseconds < 500) {
+                Application.DoEvents();
+                System.Threading.Thread.Sleep(1);
+            }
+            check(Native.IsWindowVisible(window) && form.Handle == window &&
+                Native.GetWindowThreadProcessId(window, out process) != 0 && process == GetCurrentProcessId(),
+                "The exact owned HWND becomes visible without recreating its handle");
+            return window;
+        }
+
+        static PreviewTester.Match NativeMatch(PreviewTester reader, string caption)
+        {
+            var outer = new System.Windows.Rect(0, 0, 80, 50);
+            var body = new System.Windows.Rect(5, 5, 70, 30);
+            var match = new PreviewTester.Match { Card = new PreviewCard(outer, body, caption, default(ShellCards.PopupContext)) };
+            reader.ReadMatch(match, null);
+            return match;
         }
 
         static void Profiles(Action<bool, string> check)

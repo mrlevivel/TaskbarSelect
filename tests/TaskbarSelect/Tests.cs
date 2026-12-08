@@ -3577,7 +3577,8 @@ namespace TaskbarSelect
         {
             try {
                 SettingsTaskbarIdentityTests.Run(Assert);
-                Console.WriteLine("PASS: " + count + " hidden settings taskbar identity checks"); return 0;
+                SettingsTaskbarIdentityTests.RunNativeThumbnail(Assert);
+                Console.WriteLine("PASS: " + count + " settings taskbar identity and native thumbnail checks"); return 0;
             } catch (Exception error) { Console.Error.WriteLine(error); return 1; }
         }
         internal static int RunAppearance()

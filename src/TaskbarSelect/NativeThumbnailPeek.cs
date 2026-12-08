@@ -61,8 +61,12 @@ namespace TaskbarSelect
         internal bool TaskbarIsCurrent() { return reader.TaskbarIsCurrent(); }
         internal long InteractionVersion { get { return reader.InteractionVersion; } }
         internal bool OwnsWindow(IntPtr window) { return peek.OwnsWindow(window); }
-        internal PreviewTester.HoverSnapshot CardAt(TaskbarMover.Point point)
-        { return reader.CardAt(new NativeTaskbar.Pixel { X = point.X, Y = point.Y }); }
+        internal PreviewTester.HoverSnapshot MoveCardAt(TaskbarMover.Point point)
+        {
+            var card = reader.CardAt(new NativeTaskbar.Pixel { X = point.X, Y = point.Y });
+            // Settings uses the existing native left-click path even when minimized.
+            return card != null && SettingsForm.IsSettingsWindow(card.Window) ? null : card;
+        }
 
         bool HandoffReady { get { return (!peek.HoldingForFocus || peek.FocusHandoffReady) && Confirmed(); } }
         bool IFocusIndicatorHandoff.Ready { get { return HandoffReady; } }
@@ -229,7 +233,7 @@ namespace TaskbarSelect
             uint process;
             return candidate != null && Native.GetWindowThreadProcessId(candidate.Handle, out process) != 0 &&
                 process == candidate.Process && NativeProcessIdentity.Started(process) == candidate.ProcessStarted &&
-                allowed(candidate);
+                PreviewTester.SupportsWindow(process, candidate.Handle) && allowed(candidate);
         }
 
         bool FrameClipCurrent()

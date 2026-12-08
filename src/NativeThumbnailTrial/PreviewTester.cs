@@ -316,7 +316,7 @@ internal sealed class PreviewTester : IDisposable
         }
     }
     string lastReadError;
-    void ReadMatch(Match match, Match cached)
+    internal void ReadMatch(Match match, Match cached)
     {
         if(cached!=null)
         {
@@ -339,7 +339,7 @@ internal sealed class PreviewTester : IDisposable
         match.Thread=candidate.Thread;
         match.Started=candidate.Started;
         // App identity and token reads belong on the reader, before it publishes the first frame.
-        if(!integrated || candidate.Process==OwnProcess) return;
+        if(!integrated || !SupportsWindow(candidate.Process,candidate.Window)) return;
         var app=TaskbarSelect.AppCatalog.ForWindow(candidate.Window);
         if(app==null) return;
         match.RequiresAdministrator=TaskbarSelect.NativeProcessIdentity.RequiresAdministrator(candidate.Process);
@@ -349,9 +349,14 @@ internal sealed class PreviewTester : IDisposable
             match.AppKey=app.Key;
     }
 
+    internal static bool SupportsWindow(uint process, IntPtr window)
+    {
+        return process!=OwnProcess || TaskbarSelect.SettingsForm.IsSettingsWindow(window);
+    }
+
     internal static bool EligibleForIntegration(Match match, Func<string,bool> excluded, bool administratorActive)
     {
-        return match!=null && !String.IsNullOrWhiteSpace(match.AppKey) &&
+        return match!=null && !String.IsNullOrWhiteSpace(match.AppKey) && SupportsWindow(match.Owner,match.Window) &&
             !(administratorActive && match.RequiresAdministrator) && excluded!=null && !excluded(match.AppKey);
     }
 

@@ -602,11 +602,19 @@ namespace TaskbarSelect
         bool reading, active, activationPreviewUpdatePending;
         internal bool TaskbarIdentityReady { get; private set; }
         IntPtr taskbarIdentityWindow;
+        static IntPtr settingsTaskbarWindow;
+
+        internal static bool IsSettingsWindow(IntPtr window)
+        {
+            return window != IntPtr.Zero && window == System.Threading.Interlocked.CompareExchange(
+                ref settingsTaskbarWindow, IntPtr.Zero, IntPtr.Zero);
+        }
 
         protected override void OnHandleCreated(EventArgs e)
         {
             taskbarIdentityWindow = Handle;
             TaskbarIdentityReady = SettingsTaskbarIdentity.Apply(taskbarIdentityWindow, SettingsTaskbarIdentity.CurrentId);
+            System.Threading.Interlocked.Exchange(ref settingsTaskbarWindow, taskbarIdentityWindow);
             base.OnHandleCreated(e);
         }
 
@@ -614,6 +622,7 @@ namespace TaskbarSelect
         {
             // Release the shell property while this HWND is still owned by us;
             // recreation installs the same profile identity on the new handle.
+            System.Threading.Interlocked.CompareExchange(ref settingsTaskbarWindow, IntPtr.Zero, taskbarIdentityWindow);
             if (TaskbarIdentityReady) SettingsTaskbarIdentity.Clear(taskbarIdentityWindow);
             TaskbarIdentityReady = false;
             taskbarIdentityWindow = IntPtr.Zero;
