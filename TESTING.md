@@ -4,6 +4,8 @@
 
 The thumbnail tests cover first hover, duplicate titles alongside a unique title, and right-click handling when Explorer exposes or omits the activation action. Minimized-window tests cover delayed restores, other input during the wait, and moving the selected window only once. Ghost Bar tests cover turning the focus frame off while a preview is open. The package checks compare all nine portable files with their build inputs.
 
+The reader checks also cover pausing and resuming thumbnail lookup. Restore checks distinguish a confirmed move from a partial placement change that can be undone. Token checks cover the standard permissions required to start the Windows thumbnail reader.
+
 ## Beta 21 release qualification
 
 - Passed 40,225 application checks and 236 dedicated updater checks. The Ghost Bar focus cases passed. One native shortcut rebind check was skipped because the key combination was already in use.

@@ -20,6 +20,7 @@ namespace TaskbarSelect
 
         [DllImport("user32.dll")] static extern bool ShowWindow(IntPtr window, int command);
         [DllImport("user32.dll")] static extern bool IsIconic(IntPtr window);
+        [DllImport("user32.dll")] static extern bool IsZoomed(IntPtr window);
         [DllImport("user32.dll")] static extern IntPtr MonitorFromPoint(TaskbarMover.Point point, uint flags);
         [DllImport("user32.dll")] static extern IntPtr SendMessage(IntPtr window, uint message, IntPtr wParam, IntPtr lParam);
         [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
@@ -54,6 +55,7 @@ namespace TaskbarSelect
         // separate desktop validation covers Explorer's physical click proof.
         internal static void RunSettingsRestoreAuthorization(Action<bool, string> check)
         {
+            SettingsRestoreOutcomes(check);
             if (Screen.AllScreens.Length < 2) {
                 Console.WriteLine("Settings restore authorization check needs two distinct monitor work areas.");
                 return;
@@ -74,6 +76,34 @@ namespace TaskbarSelect
             bool closed = CloseDesktop(desktop);
             if (failure != null) throw new InvalidOperationException("Private desktop Settings restore validation failed.", failure);
             check(closed, "Closed the private Settings restore desktop");
+        }
+
+        static void SettingsRestoreOutcomes(Action<bool, string> check)
+        {
+            var source = new Native.MonitorInfo { Device = "source" };
+            var destination = new Native.MonitorInfo { Device = "destination" };
+            foreach (bool maximized in new[] { false, true }) {
+                var before = new WindowHistory.Entry { Window = new IntPtr(1), Process = 2, ProcessStarted = 3,
+                    Monitor = source, Placement = new WindowHistory.Placement { ShowCommand = maximized ? 3 : 1 } };
+                var after = before.Copy();
+                Func<bool, bool, TaskbarMover.SettingsRestoreOutcome> observe = (restored, zoomed) =>
+                    TaskbarMover.ObserveSettingsRestore(before, after, destination, restored, zoomed);
+                check(observe(false, maximized) == TaskbarMover.SettingsRestoreOutcome.Unconfirmed,
+                    "Unchanged or rolled-back Settings placement receives no move Undo");
+                after.Placement.NormalPosition.Right++;
+                check(observe(false, maximized) == TaskbarMover.SettingsRestoreOutcome.Changed,
+                    "A partial change to Settings restore bounds needs Undo even when it did not land");
+                after.Monitor = destination;
+                check(observe(false, maximized) == TaskbarMover.SettingsRestoreOutcome.Changed,
+                    "A changed Settings monitor cannot count as a visible restore by itself");
+                check(observe(true, !maximized) == TaskbarMover.SettingsRestoreOutcome.Changed,
+                    "Visible Settings on the destination in the wrong show state receives Undo and no success");
+                check(observe(true, maximized) == TaskbarMover.SettingsRestoreOutcome.Moved,
+                    "Settings success requires the destination monitor and the expected show state");
+                after.ProcessStarted++;
+                check(observe(true, maximized) == TaskbarMover.SettingsRestoreOutcome.Unconfirmed,
+                    "A replaced Settings process receives no move status or Undo");
+            }
         }
 
         static void RunSettingsRestoreOnDesktop(Action<bool, string> check)
@@ -141,26 +171,43 @@ namespace TaskbarSelect
                     var history = (WindowHistory)typeof(TaskbarMover).GetField("history", fields).GetValue(mover);
                     IntPtr sourceMonitor = Native.MonitorFromWindow(settings, 2);
                     using (var positions = new RestorePositions(settings)) {
-                        foreach (bool systemCommand in new[] { false, true }) {
-                            positions.VisibleMonitors.Clear();
-                            armAt(settings, now());
-                            string route = systemCommand ? "SC_RESTORE" : "ShowWindowAsync(SW_RESTORE)";
-                            if (systemCommand) SendMessage(settings, 0x0112, new IntPtr(0xF120), IntPtr.Zero);
-                            else check(Native.ShowWindowAsync(settings, 9), "Queued " + route + " on the private desktop");
-                            var wait = Stopwatch.StartNew();
-                            while (IsIconic(settings) && wait.ElapsedMilliseconds < 1000) {
-                                Application.DoEvents(); Thread.Sleep(1);
-                            }
-                            check(!IsIconic(settings) && Native.MonitorFromWindow(settings, 2) == destination,
-                                route + " restores the actual Settings window on the destination");
-                            check(positions.VisibleMonitors.Count > 0 && positions.VisibleMonitors.All(item => item == destination),
-                                route + " commits no visible Settings position on the source monitor");
-                            check(!mover.TryTakeSettingsRestoreTarget(settings, out monitor) && monitor == IntPtr.Zero,
-                                route + " consumes the Settings authorization once");
-                            check(history.Undo() && Native.MonitorFromWindow(settings, 2) == sourceMonitor,
-                                "Undo after " + route + " returns Settings to its original monitor");
+                        foreach (bool maximized in new[] { false, true }) {
+                            ShowWindow(settings, maximized ? 3 : 1);
                             ShowWindow(settings, 7);
-                            check(IsIconic(settings), "Minimized Settings again on the private desktop");
+                            check(IsIconic(settings) && (WindowHistory.Capture(settings).Placement.ShowCommand == 3) == maximized,
+                                "Minimized Settings retains its expected restored show state");
+                            var beforeCancel = WindowHistory.Capture(settings).Placement;
+                            mover.StageSettingsRestore(form, destination);
+                            Application.DoEvents();
+                            var afterCancel = WindowHistory.Capture(settings).Placement;
+                            check(IsIconic(settings) && Native.MonitorFromWindow(settings, 2) == sourceMonitor &&
+                                AreaPolicy.Equal(beforeCancel.NormalPosition, afterCancel.NormalPosition) &&
+                                beforeCancel.ShowCommand == afterCancel.ShowCommand && !history.Available &&
+                                mover.LastStatus == "Settings restore to the selected monitor could not be confirmed",
+                                "A canceled Settings restore preserves source placement and show state without adding Undo");
+                            foreach (bool systemCommand in new[] { false, true }) {
+                                positions.VisibleMonitors.Clear();
+                                armAt(settings, now());
+                                string route = systemCommand ? "SC_RESTORE" : "ShowWindowAsync(SW_RESTORE)";
+                                if (systemCommand) SendMessage(settings, 0x0112, new IntPtr(0xF120), IntPtr.Zero);
+                                else check(Native.ShowWindowAsync(settings, 9), "Queued " + route + " on the private desktop");
+                                var wait = Stopwatch.StartNew();
+                                while (IsIconic(settings) && wait.ElapsedMilliseconds < 1000) {
+                                    Application.DoEvents(); Thread.Sleep(1);
+                                }
+                                check(!IsIconic(settings) && Native.MonitorFromWindow(settings, 2) == destination && IsZoomed(settings) == maximized,
+                                    route + " restores the actual Settings window on the destination in its expected state");
+                                check(mover.LastStatus == "Moved Settings to the selected monitor",
+                                    route + " reports success after verifying the visible restore on the destination");
+                                check(positions.VisibleMonitors.Count > 0 && positions.VisibleMonitors.All(item => item == destination),
+                                    route + " commits no visible Settings position on the source monitor");
+                                check(!mover.TryTakeSettingsRestoreTarget(settings, out monitor) && monitor == IntPtr.Zero,
+                                    route + " consumes the Settings authorization once");
+                                check(history.Undo() && Native.MonitorFromWindow(settings, 2) == sourceMonitor,
+                                    "Undo after " + route + " returns Settings to its original monitor");
+                                ShowWindow(settings, 7);
+                                check(IsIconic(settings), "Minimized Settings again on the private desktop");
+                            }
                         }
                     }
                 }

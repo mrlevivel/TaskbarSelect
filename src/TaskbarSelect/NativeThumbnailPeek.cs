@@ -48,7 +48,6 @@ namespace TaskbarSelect
                     catch (Exception) { Clear("preview handoff unavailable"); }
                     finally { activate(); }
                 }, null), appExcluded: appExcluded);
-                reader.RightClickEnabled = false;
                 reader.Start();
             } catch {
                 try { if (reader != null) reader.Dispose(); }
@@ -58,6 +57,7 @@ namespace TaskbarSelect
         }
 
         internal IFocusIndicatorHandoff FocusFrameHandoff { get { return handoff == null ? null : this; } }
+        internal bool ReaderActive { get { return reader.ReaderActive; } }
         internal bool TaskbarIsCurrent() { return reader.TaskbarIsCurrent(); }
         internal long InteractionVersion { get { return reader.InteractionVersion; } }
         internal bool OwnsWindow(IntPtr window) { return peek.OwnsWindow(window); }
@@ -86,14 +86,16 @@ namespace TaskbarSelect
             return adopted;
         }
 
-        internal void Update(Settings settings, bool interactionAllowed, bool chooserVisible, bool administratorActive)
+        internal void Update(Settings settings, bool interactionAllowed, bool chooserVisible, bool administratorActive, bool nativeLeftClickEnabled)
         {
             currentSettings = settings;
             reader.AdministratorActive = administratorActive;
-            reader.RightClickEnabled = interactionAllowed && !chooserVisible && FocusIndicatorNative.DesktopAllowed();
+            bool rightClickEnabled = interactionAllowed && !chooserVisible;
+            bool desktopAllowed = (rightClickEnabled || nativeLeftClickEnabled) && FocusIndicatorNative.DesktopAllowed();
+            reader.SetConsumers(rightClickEnabled && desktopAllowed, nativeLeftClickEnabled && desktopAllowed);
             bool canShow = reader.RightClickEnabled && FocusAppearance.FrameStyle(settings.FocusIndicatorStyle) != FocusIndicatorMode.Off;
+            if (!canShow) { dismissedHover = null; Clear("disabled"); return; }
             PreparePendingFocus();
-            if (!canShow) { Clear("disabled"); return; }
 
             IntPtr foreground = FocusedWindowNative.Foreground();
             long now = clock.ElapsedMilliseconds;
@@ -350,7 +352,7 @@ namespace TaskbarSelect
 
         internal void Suspend()
         {
-            reader.RightClickEnabled = false;
+            reader.SetConsumers(false, false);
             dismissedHover = null;
             Clear("suspended");
         }

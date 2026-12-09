@@ -45,8 +45,7 @@ namespace TaskbarSelect
             if (!evidence.DesktopRuntime) return "Open the installed Taskbar Select normally to install an update.";
             if (!evidence.Production) return "An isolated tester can check for updates, but cannot replace your installed app.";
             var identity = evidence.Identity;
-            if (identity == null || !identity.IntegrityAvailable || !identity.ElevationAvailable || identity.Elevated ||
-                identity.IntegrityLevel != NativeProcessIdentity.Medium)
+            if (identity == null || !identity.IsStandardUser)
                 return "Open the installed Taskbar Select normally, without Run as administrator, to install an update.";
             if (!evidence.RegistrationPresent) return PortableError;
             if (!evidence.RegistrationValid || !evidence.ExecutableSafe || !evidence.UninstallerSafe) return VerificationError;

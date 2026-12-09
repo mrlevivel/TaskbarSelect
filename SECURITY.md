@@ -2,9 +2,9 @@
 
 ## Current candidate
 
-Taskbar Select beta 19 is an unsigned Windows 11 x64 beta. The [official releases](https://github.com/mrlevivel/TaskbarSelect/releases) list the exact packages and validation scope.
+Taskbar Select beta 22 is an unsigned Windows 11 x64 beta. The [official releases](https://github.com/mrlevivel/TaskbarSelect/releases) list the exact packages and validation scope.
 
-Taskbar Select normally runs with standard permissions. Optional Administrator support uses a separately approved helper and remembers approval for the exact user, profile and build. Search launches retain normal permissions when the app is launched normally. An already elevated caller's token is inherited, so open the app normally for ordinary use and updates.
+Taskbar Select normally runs with standard permissions. It loads the bundled Windows taskbar thumbnail reader only at standard user permissions. Optional Administrator support uses a separately approved helper and remembers approval for the exact user, profile and build. Search launches retain normal permissions when the app is launched normally. An already elevated caller's token is inherited, so open the app normally for ordinary use and updates.
 
 ## Updates and privacy
 

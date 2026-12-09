@@ -2,10 +2,32 @@ using System;
 using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Runtime.Serialization;
+using System.Threading;
 using System.Windows;
 
 internal static class PreviewReaderContractTests
 {
+    const BindingFlags PrivateInstance = BindingFlags.NonPublic | BindingFlags.Instance;
+
+    static FieldInfo ReaderField(string name) { return typeof(PreviewTester).GetField(name, PrivateInstance); }
+
+    static PreviewTester UnhookedReader(AutoResetEvent wake)
+    {
+        // Exercise the production transitions without finding Explorer or registering global hooks.
+        var reader = (PreviewTester)FormatterServices.GetUninitializedObject(typeof(PreviewTester));
+        ReaderField("wakeGate").SetValue(reader, new object());
+        ReaderField("wake").SetValue(reader, wake);
+        return reader;
+    }
+
+    static object MakePress(PreviewTester.FocusRequest request)
+    {
+        var type = typeof(PreviewTester).GetNestedType("Press", BindingFlags.NonPublic);
+        var press = Activator.CreateInstance(type, true);
+        type.GetField("Request").SetValue(press, request);
+        return press;
+    }
+
     static PreviewTester.Match Card(int left, int hwnd, IntPtr inputSite = default(IntPtr), bool canInvoke = true)
     {
         return new PreviewTester.Match
@@ -77,7 +99,6 @@ internal static class PreviewReaderContractTests
     {
         const string popupClass = "XamlExplorerHostIslandWindow";
         const uint popupStyle = 0x80000000, childStyle = 0x40000000;
-        const BindingFlags privateInstance = BindingFlags.NonPublic | BindingFlags.Instance;
         var instance = GetModuleHandle(null);
         var windowClass = new WindowClass { Procedure = DefWindowProc, Instance = instance, ClassName = popupClass };
         Require(RegisterClass(ref windowClass) != 0, "Register the hidden popup fixture");
@@ -101,25 +122,25 @@ internal static class PreviewReaderContractTests
             Require(request.Hover.InputSite == site, "Focus request must retain the InputSite of the chosen card");
 
             // Seed the captured gesture without starting hooks or inspecting the real taskbar.
-            var testerType = typeof(PreviewTester);
-            var tester = (PreviewTester)FormatterServices.GetUninitializedObject(testerType);
-            testerType.GetField("shell", privateInstance).SetValue(tester, NativeTaskbar.Owner(popup));
-            var pressType = testerType.GetNestedType("Press", BindingFlags.NonPublic);
-            var press = Activator.CreateInstance(pressType, true);
-            pressType.GetField("Request").SetValue(press, request);
-            testerType.GetField("active", privateInstance).SetValue(tester, press);
+            using (var wake = new AutoResetEvent(false))
+            {
+                var tester = UnhookedReader(wake);
+                tester.SetConsumers(true, false);
+                ReaderField("shell").SetValue(tester, NativeTaskbar.Owner(popup));
+                ReaderField("active").SetValue(tester, MakePress(request));
 
-            Require(!tester.IsShellFocusTransition(request, site), "InputSite cannot authorize a transition before dispatch");
-            request.CardDispatching = true;
-            Require(tester.IsShellFocusTransition(request, site), "Exact captured popup descendant is an allowed transition");
-            Require(!tester.IsShellFocusTransition(request, differentSite), "Another child of the same popup is rejected");
-            Require(!tester.IsShellFocusTransition(request, unrelated), "An unrelated window of the same process and class is rejected");
-            Require(SetParent(site, unrelated) == popup, "Move the InputSite to the other hidden popup");
-            Require(!tester.IsShellFocusTransition(request, site), "The exact InputSite must still belong to its captured popup");
-            Require(SetParent(site, popup) == unrelated, "Return the InputSite to its original hidden popup");
-            Require(DestroyWindow(popup), "Destroy the hidden popup and its children");
-            popup = IntPtr.Zero;
-            Require(!tester.IsShellFocusTransition(request, site), "A stale captured InputSite is rejected");
+                Require(!tester.IsShellFocusTransition(request, site), "InputSite cannot authorize a transition before dispatch");
+                request.CardDispatching = true;
+                Require(tester.IsShellFocusTransition(request, site), "Exact captured popup descendant is an allowed transition");
+                Require(!tester.IsShellFocusTransition(request, differentSite), "Another child of the same popup is rejected");
+                Require(!tester.IsShellFocusTransition(request, unrelated), "An unrelated window of the same process and class is rejected");
+                Require(SetParent(site, unrelated) == popup, "Move the InputSite to the other hidden popup");
+                Require(!tester.IsShellFocusTransition(request, site), "The exact InputSite must still belong to its captured popup");
+                Require(SetParent(site, popup) == unrelated, "Return the InputSite to its original hidden popup");
+                Require(DestroyWindow(popup), "Destroy the hidden popup and its children");
+                popup = IntPtr.Zero;
+                Require(!tester.IsShellFocusTransition(request, site), "A stale captured InputSite is rejected");
+            }
         }
         finally
         {
@@ -127,6 +148,47 @@ internal static class PreviewReaderContractTests
             if (unrelated != IntPtr.Zero) DestroyWindow(unrelated);
             UnregisterClass(popupClass, instance);
             GC.KeepAlive(windowClass.Procedure);
+        }
+    }
+
+    static void VerifyReaderDemand()
+    {
+        using (var wake = new AutoResetEvent(false))
+        {
+            var tester = UnhookedReader(wake);
+            Require(!tester.ReaderActive && !wake.WaitOne(0), "An inactive reader has no poll demand");
+            tester.SetConsumers(true, true);
+            Require(tester.ReaderActive && tester.RightClickEnabled && wake.WaitOne(0), "Consumer demand wakes the reader immediately");
+            var frame = new PreviewTester.Frame { Generation = (int)ReaderField("generation").GetValue(tester) };
+            var request = new PreviewTester.FocusRequest(new PreviewTester.HoverSnapshot(frame, Card(0, 101)),
+                new IntPtr(5), 1, tester.InteractionVersion);
+            var held = MakePress(request);
+            ReaderField("held").SetValue(tester, held);
+            ReaderField("active").SetValue(tester, MakePress(request));
+            ReaderField("lastFocus").SetValue(tester, request);
+            ReaderField("frame").SetValue(tester, frame);
+            Require(tester.HeldFocus == request && tester.PendingFocus == request, "Both kinds of request are observable when enabled");
+
+            tester.SetConsumers(false, true);
+            Require(tester.ReaderActive && !tester.RightClickEnabled && wake.WaitOne(0), "A native left-click-only consumer keeps reading");
+            Require(tester.HeldFocus == null && tester.PendingFocus == null && tester.LastFocus == null && tester.RightClickOwned,
+                "Disabling right-click cancels focus and keeps ownership of the suppressed down until its up packet");
+            Require(tester.InteractionVersion == request.InteractionVersion && ReaderField("frame").GetValue(tester) == frame,
+                "A right-click-only suspension preserves left-click evidence");
+
+            tester.SetConsumers(false, false);
+            Require(!tester.ReaderActive && wake.WaitOne(0) && ReaderField("frame").GetValue(tester) == null &&
+                tester.InteractionVersion != request.InteractionVersion, "The last consumer leaving wakes the worker to discard cached evidence");
+            int pausedGeneration = (int)ReaderField("generation").GetValue(tester);
+            tester.SetConsumers(false, false);
+            Require(!wake.WaitOne(0) && (int)ReaderField("generation").GetValue(tester) == pausedGeneration,
+                "Repeated inactive updates do not wake the idle worker");
+            tester.SetConsumers(false, true);
+            Require(tester.ReaderActive && !tester.RightClickEnabled && wake.WaitOne(0) &&
+                pausedGeneration != (int)ReaderField("generation").GetValue(tester) && ReaderField("frame").GetValue(tester) == null,
+                "Native left-click can resume from pause with a fresh generation");
+            tester.SetConsumers(true, true);
+            Require(tester.HeldFocus == null && tester.PendingFocus == null, "Resume cannot resurrect an old focus request");
         }
     }
 
@@ -207,6 +269,7 @@ internal static class PreviewReaderContractTests
         Require(focus.Sequence == 2 && focus.InteractionVersion == 9 && focus.OriginalForeground == new IntPtr(5),
             "The handoff must preserve distinct click and cancellation sequences");
         VerifyRightClickEligibility();
+        VerifyReaderDemand();
         VerifyCandidateProcessLifetime();
         VerifyInputSiteTransition();
         Console.WriteLine("Native thumbnail reader contract checks passed.");

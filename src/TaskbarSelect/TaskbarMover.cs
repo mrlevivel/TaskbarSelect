@@ -467,21 +467,26 @@ namespace TaskbarSelect
             if (!movementInterrupted && !disposed && observedFullscreen == null && !preserveMoveStatus) LastStatus = moved ? success : failure;
             preserveMoveStatus = false;
         }
-        bool FocusFromShelf(IntPtr window, bool waitForRestore = false)
+        static bool RestoredOnMonitor(IntPtr window, IntPtr monitor)
+        {
+            return monitor != IntPtr.Zero && IsWindowVisible(window) && !IsIconic(window) &&
+                Native.MonitorFromWindow(window, 0) == monitor;
+        }
+        bool FocusFromShelf(IntPtr window, IntPtr restoreMonitor = default(IntPtr))
         {
             if (!BeginMovement(true, false)) return false;
+            bool waitForRestore = restoreMonitor != IntPtr.Zero;
             try {
                 movementBefore = MoveApi.Capture(window);
                 if (movementBefore == null) return false;
                 TrackMovementBefore(movementBefore);
-                while (waitForRestore && (!Native.IsWindowVisible(window) || IsIconic(window) ||
-                    Native.MonitorFromWindow(window, 0) == IntPtr.Zero)) {
+                while (waitForRestore && !RestoredOnMonitor(window, restoreMonitor)) {
                     EnsureMovementCurrent();
                     Application.DoEvents();
                     EnsureMovementCurrent();
                     System.Threading.Thread.Sleep(5);
                 }
-                return FocusWindow(window);
+                return FocusWindow(window) && (!waitForRestore || RestoredOnMonitor(window, restoreMonitor));
             } catch (MovementInterruptedException) {
                 if (waitForRestore && !disposed && movement.Expired)
                     LastStatus = "Restore requested, but focus could not be confirmed";
@@ -1701,9 +1706,10 @@ namespace TaskbarSelect
                 LastStatus = "Window is no longer available for the Ghost Bar";
                 return false;
             }
-            if (selected.SelectionOrigin == ShelfSelectionOrigin.ChooserFocusInPlace ||
-                Native.MonitorFromWindow(current.Handle, MonitorDefaultNearest) == destination) {
-                if (!ActionAllowed) return false;
+            bool focusInPlace = selected.SelectionOrigin == ShelfSelectionOrigin.ChooserFocusInPlace;
+            IntPtr source = Native.MonitorFromWindow(current.Handle, MonitorDefaultNearest);
+            if (focusInPlace || source == destination) {
+                if (!ActionAllowed || (focusInPlace && source == IntPtr.Zero)) return false;
                 if (!WindowShelfPolicy.FreshSelection(captured, Stopwatch.GetTimestamp())) {
                     LastStatus = "The Ghost Bar selection expired"; return false;
                 }
@@ -1736,8 +1742,7 @@ namespace TaskbarSelect
                     return false;
                 }
                 ShelfMinimizes.RequestedRestore(current);
-                bool focusInPlace = selected.SelectionOrigin == ShelfSelectionOrigin.ChooserFocusInPlace;
-                bool focusedAfterRestore = FocusFromShelf(current.Handle, focusInPlace);
+                bool focusedAfterRestore = FocusFromShelf(current.Handle, focusInPlace ? source : IntPtr.Zero);
                 bool accepted = !focusInPlace || focusedAfterRestore;
                 SetMoveStatus(accepted, focusInPlace ? "Restored and focused window from the Ghost Bar" :
                     "Requested window restore from the Ghost Bar", "Restore requested, but focus could not be confirmed");
@@ -2013,13 +2018,38 @@ namespace TaskbarSelect
                     var rollback = before.Placement;
                     rollback.ShowCommand = 7;
                     form.Bounds = previous;
-                    if (WindowHistory.SetWindowPlacement(window, ref rollback)) return;
-                    form.Bounds = bounds;
+                    if (!WindowHistory.SetWindowPlacement(window, ref rollback)) form.Bounds = bounds;
                 }
-                history.Remember(before);
-                lastMove = null;
-                LastStatus = "Moved Settings to the selected monitor";
+                var after = MoveApi.Capture(window);
+                bool reachedDestination = RestoredOnMonitor(window, destination);
+                var outcome = ObserveSettingsRestore(before, after, target, reachedDestination, IsZoomed(window));
+                if (outcome == SettingsRestoreOutcome.Moved || outcome == SettingsRestoreOutcome.Changed) {
+                    history.Remember(before);
+                    lastMove = null;
+                }
+                LastStatus = outcome == SettingsRestoreOutcome.Moved ? "Moved Settings to the selected monitor" :
+                    outcome == SettingsRestoreOutcome.Changed ? "Settings restore did not reach the requested display and state; Undo is available" :
+                    "Settings restore to the selected monitor could not be confirmed";
             });
+        }
+
+        internal enum SettingsRestoreOutcome { Unconfirmed, Changed, Moved }
+
+        internal static SettingsRestoreOutcome ObserveSettingsRestore(WindowHistory.Entry before, WindowHistory.Entry after,
+            Native.MonitorInfo target, bool restoredOnDestination, bool maximized)
+        {
+            if (after == null || after.Window != before.Window || after.Process != before.Process ||
+                after.ProcessStarted != before.ProcessStarted) return SettingsRestoreOutcome.Unconfirmed;
+            bool expectedMaximized = before.Placement.ShowCommand == 3;
+            if (restoredOnDestination && maximized == expectedMaximized && ReturnPlacement.SameMonitor(after.Monitor, target))
+                return SettingsRestoreOutcome.Moved;
+            // The native click can restore Settings normally on the source display
+            // even when our move failed. Only a changed placement needs move Undo.
+            if (!String.Equals(after.Monitor.Device, before.Monitor.Device, StringComparison.OrdinalIgnoreCase) ||
+                !AreaPolicy.Equal(after.Placement.NormalPosition, before.Placement.NormalPosition) ||
+                (after.Placement.ShowCommand == 3) != expectedMaximized)
+                return SettingsRestoreOutcome.Changed;
+            return SettingsRestoreOutcome.Unconfirmed;
         }
 
         bool PositionOrdinaryWindow(IntPtr window, Native.Rect bounds, WindowHistory.Entry before)

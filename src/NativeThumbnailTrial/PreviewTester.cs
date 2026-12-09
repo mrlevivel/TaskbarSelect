@@ -83,8 +83,10 @@ internal sealed class PreviewTester : IDisposable
     sealed class Press { public Match Pick; public Frame Frame; public IntPtr Original; public uint ReleaseTime;
         public NativeTaskbar.Pixel ReleasePoint; public int Sequence, PointerLeft, Trial; public long Released;
         public uint LastPointerTime;
-        public bool Cancelled, Replay;
+        public volatile bool Cancelled;
+        public bool Replay;
         public FocusRequest Request; }
+    const int RightClickConsumer=1, CardLookupConsumer=2;
     readonly NativeTaskbar.MouseProc mouse, keyboard;
     readonly NativeTaskbar.WinEvent shellEvent;
     IntPtr hook,keyHook,events;
@@ -96,7 +98,8 @@ internal sealed class PreviewTester : IDisposable
     volatile Press held;
     volatile Press active;
     volatile bool stopping;
-    volatile bool rightClickEnabled=true;
+    volatile int consumers;
+    int readerEpoch;
     volatile bool administratorActive;
     readonly bool integrated;
     readonly Action<Action> prepareOnUi;
@@ -109,7 +112,38 @@ internal sealed class PreviewTester : IDisposable
         get { return Interlocked.CompareExchange(ref handoffPreviewWindow,IntPtr.Zero,IntPtr.Zero); }
         set { Interlocked.Exchange(ref handoffPreviewWindow,value); }
     }
-    internal bool RightClickEnabled { get { return rightClickEnabled; } set { rightClickEnabled=value; } }
+    internal bool RightClickEnabled { get { return (consumers & RightClickConsumer)!=0; } }
+    internal bool ReaderActive { get { return consumers!=0; } }
+    // The owning UI thread configures demand and handles the input hooks.
+    internal void SetConsumers(bool rightClick, bool cardLookup)
+    {
+        int next=(rightClick ? RightClickConsumer : 0) | (cardLookup ? CardLookupConsumer : 0);
+        lock(wakeGate)
+        {
+            int previous=consumers;
+            if(stopping || next==previous) return;
+            consumers=next;
+            if((previous==0)!=(next==0))
+            {
+                Interlocked.Increment(ref readerEpoch);
+                Interlocked.Increment(ref generation);
+                frame=null;
+            }
+            if(next==0 || ((previous & CardLookupConsumer)!=0 && !cardLookup))
+                Interlocked.Increment(ref inputSequence);
+            if((previous & RightClickConsumer)!=0 && !rightClick)
+            {
+                // Keep only enough of a suppressed down packet to consume its up.
+                var press=held;
+                if(press!=null) press.Cancelled=true;
+                var click=active;
+                active=null;
+                lastFocus=null;
+                lastFocusResult=click==null ? null : new FocusResult(click.Request.Sequence,"interaction-disabled");
+            }
+            if(!wakeClosed) wake.Set();
+        }
+    }
     internal bool AdministratorActive { set { administratorActive=value; } }
     internal bool RightClickOwned { get { return held!=null || active!=null; } }
     internal long InteractionVersion { get { return Volatile.Read(ref inputSequence); } }
@@ -119,10 +153,10 @@ internal sealed class PreviewTester : IDisposable
         return NativeTaskbar.FindWindow("Shell_TrayWnd",null)==bar && NativeTaskbar.Owner(bar)==shell &&
             TaskbarSelect.NativeProcessIdentity.Started(shell)==shellStarted;
     }
-    internal FocusRequest PendingFocus { get { var click=active; return click==null ? null : click.Request; } }
+    internal FocusRequest PendingFocus { get { var click=active; return RightClickEnabled && click!=null ? click.Request : null; } }
     internal FocusRequest HeldFocus { get {
         var press=held;
-        return press!=null && !press.Cancelled && press.Request.InteractionVersion==InteractionVersion ? press.Request : null;
+        return RightClickEnabled && press!=null && !press.Cancelled && press.Request.InteractionVersion==InteractionVersion ? press.Request : null;
     } }
     internal FocusRequest LastFocus { get { return lastFocus; } }
     internal FocusResult LastFocusResult { get { return lastFocusResult; } }
@@ -156,7 +190,7 @@ internal sealed class PreviewTester : IDisposable
     internal bool IsShellFocusTransition(FocusRequest request, IntPtr foreground)
     {
         var click=active;
-        if(foreground==IntPtr.Zero || click==null || click.Request!=request ||
+        if(!RightClickEnabled || foreground==IntPtr.Zero || click==null || click.Request!=request ||
             (!request.CardDispatching && !request.CardInvoked) ||
             request.InteractionVersion!=InteractionVersion || NativeTaskbar.Owner(foreground)!=shell)
             return false;
@@ -171,6 +205,7 @@ internal sealed class PreviewTester : IDisposable
     internal PreviewTester(bool integrated=false, Action<Action> prepareOnUi=null, Func<string, bool> appExcluded=null)
     {
         this.integrated=integrated;
+        consumers=integrated ? 0 : RightClickConsumer | CardLookupConsumer;
         this.prepareOnUi=prepareOnUi;
         this.appExcluded=appExcluded;
         mouse=Mouse; keyboard=Keyboard; shellEvent=OnShellEvent;
@@ -210,7 +245,7 @@ internal sealed class PreviewTester : IDisposable
     }
     void OnShellEvent(IntPtr h,uint evt,IntPtr window,int obj,int child,uint thread,uint ticks)
     {
-        if(stopping || window==IntPtr.Zero || obj!=0 || child!=0) return;
+        if(stopping || !ReaderActive || window==IntPtr.Zero || obj!=0 || child!=0) return;
         var old=frame;
         if((old!=null && old.Popup==window) || NativeTaskbar.PopupClass(window))
         { Interlocked.Increment(ref generation);SignalReader(); }
@@ -236,8 +271,18 @@ internal sealed class PreviewTester : IDisposable
     void ReadUntilStopped()
     {
         Frame previous=null;long resolved=0;
+        int epoch=Volatile.Read(ref readerEpoch);
+        bool usedShellCache=false;
         while(!stopping)
         {
+            int currentEpoch=Volatile.Read(ref readerEpoch);
+            if(currentEpoch!=epoch)
+            {
+                previous=null;resolved=0;epoch=currentEpoch;
+                if(usedShellCache) { ShellCards.CloseThreadCache();usedShellCache=false; }
+            }
+            if(!ReaderActive) { wake.WaitOne();continue; }
+            int version=Volatile.Read(ref generation);
             int delay=60;
             try
             {
@@ -254,10 +299,12 @@ internal sealed class PreviewTester : IDisposable
                 else if(overBar || NativeTaskbar.OnWindow(host,p) || (previous!=null && previous.Popup==host))
                 {
                     delay=18;
-                    int version=Volatile.Read(ref generation);
+                    if(!ReaderActive || epoch!=Volatile.Read(ref readerEpoch)) continue;
                     var box=NativeTaskbar.Bounds(host);
                     long started=Now;
+                    usedShellCache=true;
                     var cards=ShellCards.Read(host);
+                    if(!ReaderActive || epoch!=Volatile.Read(ref readerEpoch)) continue;
                     if(cards==null || cards.Length==0 || cards.Length>64 ||
                         TaskbarSelect.NativeProcessIdentity.Started(shell)!=shellStarted ||
                         !NativeTaskbar.Near(box,NativeTaskbar.Bounds(host)) ||
@@ -282,12 +329,14 @@ internal sealed class PreviewTester : IDisposable
                     int matches=0;
                     for(int i=0;i<cards.Length;i++)
                     {
+                        if(epoch!=Volatile.Read(ref readerEpoch)) break;
                         var card=cards[i];
                         var match=new Match{Card=card};
                         if(!card.Body.IsEmpty && card.Caption.Length>0 && box.Contains(card.Outer) && card.Outer.Contains(card.Body))
                             ReadMatch(match,reuse ? previous.Items[i] : null);
                         map.Items[i]=match;
                     }
+                    if(epoch!=Volatile.Read(ref readerEpoch)) continue;
                     for(int i=0;i<map.Items.Length;i++)
                     {
                         if(map.Items[i].Window==IntPtr.Zero) continue;
@@ -297,12 +346,18 @@ internal sealed class PreviewTester : IDisposable
                         if(duplicate) map.Items[i].Window=IntPtr.Zero; else matches++;
                     }
                     if(!reuse) resolved=Now;
-                    if(version==Volatile.Read(ref generation) && NativeTaskbar.Near(box,NativeTaskbar.Bounds(host)))
+                    if(NativeTaskbar.Near(box,NativeTaskbar.Bounds(host)))
                     {
                         var status="Matched "+matches+" of "+cards.Length+" previews";
-                        if(previous==null || previous.Generation!=version || previous.Popup!=host || Mapping!=status)
-                            Trace("event=popup mapped="+matches+" cards="+cards.Length);
-                        previous=map;frame=map;Mapping=status;
+                        lock(wakeGate)
+                        {
+                            if(!stopping && ReaderActive && epoch==readerEpoch && version==Volatile.Read(ref generation))
+                            {
+                                if(previous==null || previous.Generation!=version || previous.Popup!=host || Mapping!=status)
+                                    Trace("event=popup mapped="+matches+" cards="+cards.Length);
+                                previous=map;frame=map;Mapping=status;
+                            }
+                        }
                     }
                     delay=matches>0?36:24;
                 }
@@ -392,10 +447,13 @@ internal sealed class PreviewTester : IDisposable
     internal HoverSnapshot GetHover()
     {
         NativeTaskbar.Pixel p;
-        return !stopping && NativeTaskbar.GetCursorPos(out p) ? CardAt(p) : null;
+        return !stopping && RightClickEnabled && NativeTaskbar.GetCursorPos(out p) ? HitCard(p) : null;
     }
 
     internal HoverSnapshot CardAt(NativeTaskbar.Pixel p)
+    { return (consumers & CardLookupConsumer)!=0 ? HitCard(p) : null; }
+
+    HoverSnapshot HitCard(NativeTaskbar.Pixel p)
     {
         var f=frame;
         if(stopping || !Available(f,p) ||
@@ -432,12 +490,13 @@ internal sealed class PreviewTester : IDisposable
     void ObserveInput()
     {
         Interlocked.Increment(ref inputSequence);
-        if(held!=null) held.Cancelled=true;
+        var press=held;
+        if(press!=null) press.Cancelled=true;
     }
     IntPtr Keyboard(int code,IntPtr message,IntPtr data)
     {
         // KBDLLHOOKSTRUCT.flags follows two DWORDs. Do not read the key or scan code.
-        if(code==0 && (Marshal.ReadInt32(data,8)&0x12)==0) ObserveInput();
+        if(code==0 && ReaderActive && (Marshal.ReadInt32(data,8)&0x12)==0) ObserveInput();
         return NativeTaskbar.CallNextHookEx(IntPtr.Zero,code,message,data);
     }
 #if SCOPED_QA_REPLAY
@@ -468,7 +527,9 @@ internal sealed class PreviewTester : IDisposable
     IntPtr Mouse(int code,IntPtr message,IntPtr data)
     {
         int type=message.ToInt32();
-        if(code!=0 || (type==0x200 && held==null && active==null))
+        var press=held;
+        if(code!=0 || (!ReaderActive && (type!=0x205 || press==null)) ||
+            (type==0x200 && (press==null || press.Cancelled) && active==null))
             return NativeTaskbar.CallNextHookEx(IntPtr.Zero,code,message,data);
         var packet=(NativeTaskbar.MousePacket)Marshal.PtrToStructure(data,typeof(NativeTaskbar.MousePacket));
         bool replay=false;
@@ -481,7 +542,7 @@ internal sealed class PreviewTester : IDisposable
         }
         if(type==0x200)
         {
-            if(held!=null && !SameCard(held,packet.Position)) held.Cancelled=true;
+            if(press!=null && !press.Cancelled && !SameCard(press,packet.Position)) press.Cancelled=true;
             var click=active;
             if(click!=null)
             {
@@ -492,7 +553,7 @@ internal sealed class PreviewTester : IDisposable
         else if(type==0x205 && held!=null && held.Replay==replay)
         {
             var click=held;held=null;
-            if(stopping || !rightClickEnabled || click.Cancelled || !Eligible(click.Pick) ||
+            if(stopping || !RightClickEnabled || click.Cancelled || !Eligible(click.Pick) ||
                 !SameCard(click,packet.Position) || !NativeTaskbar.ClearGesture())
             {
                 lastFocusResult=new FocusResult(click.Request.Sequence,"release-canceled");
@@ -505,7 +566,7 @@ internal sealed class PreviewTester : IDisposable
                 click.ReleasePoint=packet.Position;click.Released=Now;
                 active=click;
                 Action activate=delegate{
-                    if(active!=click) return;
+                    if(active!=click || !RightClickEnabled) return;
                     if(!stopping && ThreadPool.QueueUserWorkItem(delegate{Activate(click);})) return;
                     lastFocusResult=new FocusResult(click.Request.Sequence,stopping ? "stopped" : "focus-worker-unavailable");
                     active=null;
@@ -519,7 +580,7 @@ internal sealed class PreviewTester : IDisposable
         {
             ObserveInput();
             var f=frame;
-            if(!stopping && rightClickEnabled && held==null && active==null && Available(f,packet.Position) && NativeTaskbar.ClearGesture())
+            if(!stopping && RightClickEnabled && held==null && active==null && Available(f,packet.Position) && NativeTaskbar.ClearGesture())
             {
                 var pick=Pick(f,packet.Position,true);
 #if SCOPED_QA_REPLAY
@@ -528,7 +589,7 @@ internal sealed class PreviewTester : IDisposable
 #endif
                 if(Eligible(pick) && TargetIsCurrent(pick))
                 {
-                    var press=new Press{Frame=f,Pick=pick,Original=NativeTaskbar.GetForegroundWindow(),
+                    press=new Press{Frame=f,Pick=pick,Original=NativeTaskbar.GetForegroundWindow(),
                         Trial=Interlocked.Increment(ref trial),Replay=replay};
                     press.Request=new FocusRequest(new HoverSnapshot(f,pick),press.Original,press.Trial,InteractionVersion,
                         VerifiedShellRoot(f.Popup),VerifiedShellRoot(bar));
@@ -548,9 +609,10 @@ internal sealed class PreviewTester : IDisposable
         {
             string details=TrialDetails(c);
             Func<bool> fresh=delegate{
-                return !stopping && rightClickEnabled && Age(c.Released)<=750 &&
+                return !stopping && RightClickEnabled && active==c && Age(c.Released)<=750 &&
                     Volatile.Read(ref inputSequence)==c.Sequence && Eligible(c.Pick);
             };
+            if(!fresh()) { result="focus-context-changed";return; }
             Func<bool> context=delegate{
                 if(!fresh()) return false;
                 uint last=NativeTaskbar.InputTime();
@@ -605,11 +667,19 @@ internal sealed class PreviewTester : IDisposable
         catch(Exception ex){Last="Could not verify focus";Trace("focus-error="+ex.GetType().Name+TrialDetails(c));}
         finally
         {
-            var receipt=new FocusResult(c.Request.Sequence,result);
-            if(!stopping && receipt.Succeeded) lastFocus=c.Request;
-            lastFocusResult=receipt;
+            lock(wakeGate) {
+                if(active==c) {
+                    var receipt=new FocusResult(c.Request.Sequence,result);
+                    if(!stopping && receipt.Succeeded) lastFocus=c.Request;
+                    lastFocusResult=receipt;
+                }
+            }
             try { ShellCards.CloseThreadCache(); }
-            finally { active=null; }
+            finally {
+                lock(wakeGate) {
+                    if(active==c) active=null;
+                }
+            }
         }
     }
     void Trace(string line)
@@ -625,6 +695,7 @@ internal sealed class PreviewTester : IDisposable
     public void Dispose()
     {
         if(stopping) return;
+        SetConsumers(false,false);
         stopping=true;
         if(reader==null) CloseReaderWake();
         else SignalReader();

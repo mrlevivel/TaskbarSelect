@@ -8,6 +8,7 @@
 - Left-click a thumbnail on another monitor to bring the selected window there. Taskbar Select gives a minimized window time to restore on the first click. Undo returns the moved window to its previous monitor.
 - If two native thumbnails have identical titles, Taskbar Select skips the hover cue and leaves their right-clicks to Windows. Other, uniquely identifiable thumbnails in the group still work. Windows also handles the right-click when it does not expose an activation action for a thumbnail.
 - **Keep relative size and position** now resizes windows more smoothly between differently sized monitors.
+- The Taskbar Select window opens directly on the selected monitor when brought over from a minimized state. Pausing window moves also pauses the Windows thumbnail reader.
 
 ## Install or upgrade
 

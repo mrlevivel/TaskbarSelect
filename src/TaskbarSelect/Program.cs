@@ -162,7 +162,7 @@ namespace TaskbarSelect
         string nativeThumbnailError;
         long nextNativeThumbnailAttach;
         bool nativeThumbnailDependencyUnavailable;
-        internal bool NativeThumbnailPeekActive { get { return nativeThumbnailPeek != null; } }
+        internal bool NativeThumbnailPeekActive { get { return nativeThumbnailPeek != null && nativeThumbnailPeek.ReaderActive; } }
         internal readonly PinnedWindowIndicator PinRails;
         internal readonly AdministratorSupport Administrator;
         internal readonly AdministratorPermissionSwitch AdministratorPermissions;
@@ -708,8 +708,9 @@ namespace TaskbarSelect
                 IFocusIndicatorHandoff handoff = shelf == null ? null : shelf.FocusFrameHandoff;
                 if (nativeThumbnailPeek != null) {
                     try {
+                        // The mover rejects concurrent clicks itself. Keep its card lookup warm for the next click.
                         nativeThumbnailPeek.Update(Settings, !paused && !Mover.MovementBusy && tilingPicker == null,
-                            shelf != null && shelf.HasPreviewChooser, Administrator.Active);
+                            shelf != null && shelf.HasPreviewChooser, Administrator.Active, !paused && Mover.Enabled);
                         if (handoff == null) handoff = nativeThumbnailPeek.FocusFrameHandoff;
                     } catch (Exception) { StopNativeThumbnailPeek(); nativeThumbnailError = "Native thumbnail preview unavailable"; }
                 }
@@ -739,6 +740,12 @@ namespace TaskbarSelect
         internal void ServiceNativeThumbnailPeek()
         {
             if (!DesktopRuntime || disposed || exitPreparing || nativeThumbnailDependencyUnavailable) return;
+            // The popup reader lives beside the per-user executable. Only load it at ordinary user integrity.
+            if (!NativeProcessIdentity.CurrentIsStandardUser) {
+                nativeThumbnailDependencyUnavailable = true;
+                nativeThumbnailError = "Open Taskbar Select normally to use Windows taskbar thumbnail previews.";
+                return;
+            }
             long now = Stopwatch.GetTimestamp();
             try {
                 if (nativeThumbnailPeek != null) {
@@ -1315,7 +1322,7 @@ namespace TaskbarSelect
             readonly string mutexName;
             internal LifecycleEnvironment(EventWaitHandle stopEvent, string desktopMutex) { stop = stopEvent; mutexName = desktopMutex; }
             public bool Production { get { return AppProfile.ProductionSafe(); } }
-            public bool OrdinaryUser { get { return OrdinaryLifecycleUser(); } }
+            public bool OrdinaryUser { get { return NativeProcessIdentity.CurrentIsStandardUser; } }
             public bool RequiresApprovalRemoval() { return PersistentAdministrator.RequiresApprovalRemoval(PersistentAdministrator.ScopeForCurrentProfile()); }
             public IDisposable StopAndAcquire()
             {
@@ -1342,11 +1349,6 @@ namespace TaskbarSelect
             Mutex mutex;
             internal DesktopLease(Mutex value) { mutex = value; }
             public void Dispose() { if (mutex != null) { try { mutex.ReleaseMutex(); } finally { mutex.Dispose(); mutex = null; } } }
-        }
-        static bool OrdinaryLifecycleUser()
-        {
-            var identity = NativeProcessIdentity.Current;
-            return identity.IntegrityAvailable && identity.ElevationAvailable && !identity.Elevated && identity.IntegrityLevel == NativeProcessIdentity.Medium;
         }
         [STAThread]
         static int Main(string[] args)
@@ -1387,7 +1389,7 @@ namespace TaskbarSelect
             if (lifecycleCommand) {
                 try {
                     lifecycle = ApplicationLifecycle.Parse(args);
-                    if (!AppProfile.ProductionSafe() || !OrdinaryLifecycleUser()) throw new InvalidOperationException("Run the production installer normally, without Run as administrator.");
+                    if (!AppProfile.ProductionSafe() || !NativeProcessIdentity.CurrentIsStandardUser) throw new InvalidOperationException("Run the production installer normally, without Run as administrator.");
                 } catch (Exception error) { Console.Error.WriteLine(error.Message); return 2; }
             }
             if (args.Contains("--verify-installer-lifecycle")) {

@@ -1810,6 +1810,19 @@ namespace TaskbarSelect
                     mover.LastStatus == "Restore requested, but focus could not be confirmed" && focusRequests == focusBeforeRefusal &&
                     ShelfPlacement(window.Handle).ShowCommand == 2 && Native.IsWindowVisible(window.Handle),
                     "A queued restore that never takes effect times out without hiding or focusing the window");
+                if (!shelfDisplay.Primary) {
+                    mover.MoveApi.ShowAsync = delegate {
+                        window.WindowState = FormWindowState.Normal;
+                        window.Location = new Point(shelfDisplay.X + 80, shelfDisplay.Y + 80);
+                        return true;
+                    };
+                    Assert(!mover.MoveFromShelf(selected, shelfDisplay) && Native.MonitorFromWindow(window.Handle, 0) != monitor &&
+                        mover.LastStatus == "Restore requested, but focus could not be confirmed" && focusRequests == focusBeforeRefusal && !mover.CanUndo,
+                        "Right-click restore reaching another monitor cannot claim focus or create move Undo");
+                    window.Bounds = bounds;
+                    Assert(Native.ShowWindowAsync(window.Handle, 7), "The wrong-monitor fixture can return to its minimized source state");
+                    WaitFor(delegate { return ShelfPlacement(window.Handle).ShowCommand == 2; });
+                }
                 mover.MoveApi.ShowAsync = nativeShow;
                 var normalFocus = mover.MoveApi.Focus;
                 mover.MoveApi.Focus = delegate { return false; };

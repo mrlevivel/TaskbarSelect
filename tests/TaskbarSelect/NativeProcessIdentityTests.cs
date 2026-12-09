@@ -13,7 +13,27 @@ namespace TaskbarSelect
         {
             CreationRepresentation(check);
             IntegrityPolicy(check);
+            StandardUserPolicy(check);
             OwnedProcess(check);
+        }
+        static void StandardUserPolicy(Action<bool, string> check)
+        {
+            var token = new NativeProcessIdentity.Info { IntegrityAvailable = true, ElevationAvailable = true };
+            foreach (uint level in new[] { NativeProcessIdentity.Low, NativeProcessIdentity.Medium,
+                NativeProcessIdentity.MediumPlus, NativeProcessIdentity.High, NativeProcessIdentity.System }) {
+                token.IntegrityLevel = level;
+                check(token.IsStandardUser == (level == NativeProcessIdentity.Medium),
+                    "Only ordinary Medium integrity permits the per-user thumbnail reader");
+            }
+            token.IntegrityLevel = NativeProcessIdentity.Medium;
+            token.Elevated = true;
+            check(!token.IsStandardUser, "An elevated token cannot load the per-user reader");
+            token.Elevated = false;
+            token.ElevationAvailable = false;
+            check(!token.IsStandardUser, "Unknown elevation cannot load the per-user reader");
+            token.ElevationAvailable = true;
+            token.IntegrityAvailable = false;
+            check(!token.IsStandardUser, "Unknown integrity cannot load the per-user reader");
         }
         static void CreationRepresentation(Action<bool, string> check)
         {

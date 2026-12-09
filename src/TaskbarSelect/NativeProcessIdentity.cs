@@ -21,6 +21,7 @@ namespace TaskbarSelect
             internal uint IntegrityLevel;
             internal bool IntegrityAvailable, Elevated, ElevationAvailable;
             internal int Error;
+            internal bool IsStandardUser { get { return IntegrityAvailable && ElevationAvailable && !Elevated && IntegrityLevel == Medium; } }
             internal Info Copy() { return (Info)MemberwiseClone(); }
         }
         sealed class KernelHandle : SafeHandleZeroOrMinusOneIsInvalid
@@ -40,6 +41,7 @@ namespace TaskbarSelect
 
         static readonly Info self = Read(GetCurrentProcessId());
         internal static Info Current { get { return self.Copy(); } }
+        internal static bool CurrentIsStandardUser { get { return self.IsStandardUser; } }
 
         internal static long CreationTicks(FileTime creation)
         {
