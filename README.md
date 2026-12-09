@@ -16,7 +16,7 @@ Choose which monitors show a Windows taskbar, move windows by clicking their tas
 
 - **Choose your taskbars.** Hide selected secondary taskbars and keep the main one visible.
 - **Bring a window here.** Click its taskbar icon on another monitor to move it there, with relative sizing and Undo.
-- **Find a window before moving it.** Hover over its thumbnail to see it on its current monitor. Right-click to work with it there, or left-click to bring it over.
+- **Find a window before moving it.** On the main Windows taskbar or Ghost Bar, hover over a thumbnail to see the window on its current monitor. Right-click to focus it there, or left-click to bring it to you.
 - **Reach apps with Ghost Bar.** Hover near a hidden taskbar's bottom-center edge to find open windows or search for an app on the display you last focused.
 - **Work from the keyboard.** Move, minimize, pin, focus and arrange windows. Undo also restores shortcut minimizes; a lit corner identifies a pinned window.
 - **Make it yours.** Choose accent colors, focus-frame styles and optional lighting. Pause movement or restore the taskbars whenever you need to.
@@ -32,7 +32,7 @@ The beta 18 overview shows taskbar moves, Ghost Bar, shortcuts, search, layouts 
 1. Download **Setup** and **SHA256SUMS.txt** from the [beta 22 release](https://github.com/mrlevivel/TaskbarSelect/releases/tag/v1.0.0-beta.22), and compare the installer's SHA-256 with its checksum entry. Run Setup, then open Taskbar Select from Start.
 2. In Windows **Settings > Personalization > Taskbar > Taskbar behaviors**, enable **Show my taskbar on all displays**.
 3. In Taskbar Select, use **Identify**, select a secondary display and turn **Show taskbar** Off to hide it. Enable **Ghost Bar** there if you want an app switcher at the bottom edge.
-4. Enable **Bring windows to the taskbar I use** to move windows by clicking their icons on another monitor's taskbar.
+4. In Taskbar Select, open **Displays → All displays** and turn on **Bring windows to the taskbar I use**. Now you can click a running app’s icon on the screen where you want its window, even when that window is behind other apps.
 
 **Downloads are unsigned.** Microsoft Defender SmartScreen may show **"Windows protected your PC"** when you open Setup. Use the official release linked above and compare the installer with **SHA256SUMS.txt** to verify file integrity. Keep Windows security protections enabled. If Windows blocks Setup, stop and report the warning.
 
