@@ -67,6 +67,7 @@ namespace TaskbarSelect
         readonly Func<IntPtr, bool> ignored;
         readonly OwnedWindowPins pins;
         readonly object indicatedGate = new object();
+        static readonly PinnedWindowObservation[] noPins = new PinnedWindowObservation[0];
         readonly Dictionary<IntPtr, PinnedWindowObservation> indicated = new Dictionary<IntPtr, PinnedWindowObservation>();
         long indicatedEpoch;
         internal FocusedWindowStateActions(Func<IntPtr, bool> ignoreWindow = null)
@@ -84,7 +85,7 @@ namespace TaskbarSelect
         // results enter only after confirmed completion; the existing cleanup
         // ledgers and lifetime markers remain the sole restoration authority.
         internal PinnedWindowObservation[] IndicatedPins
-        { get { lock (indicatedGate) return indicated.Values.Select(value => value.Copy()).ToArray(); } }
+        { get { lock (indicatedGate) return indicated.Count == 0 ? noPins : indicated.Values.Select(value => value.Copy()).ToArray(); } }
         void Indicate(FocusedWindowSnapshot window, bool pinned, bool helperOwned)
         {
             lock (indicatedGate) {

@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Drawing;
 using System.Linq;
+using System.Text;
 using System.Windows.Forms;
 
 namespace TaskbarSelect
@@ -37,11 +38,46 @@ namespace TaskbarSelect
         { return new Display { Device = device, Identity = identity, Primary = primary, Width = 1920, Height = 1080 }; }
         internal static void Run(Action<bool, string> check)
         {
+            ProcessImageBuffers(check);
             CloseRequests(check);
             ChangedWindows(check);
             MonitorSelection(check);
             PointerSelection(check);
             OwnedNativeBoundary(check);
+        }
+        internal static void ProcessImageBuffers(Action<bool, string> check)
+        {
+            const int insufficientBuffer = 122, invalidData = 13, accessDenied = 5;
+            var process = new IntPtr(7);
+            foreach (int pathLength in new[] { 75, 259, 260, 32767, 32768 }) {
+                string expected = @"C:\" + new string('a', pathLength - 7) + ".exe";
+                var sizes = new List<int>();
+                bool sameHandle = true, suppliedCapacity = true;
+                int error;
+                string actual = NativeProcessIdentity.ReadProcessImage(process, delegate(IntPtr handle, StringBuilder image, ref int length) {
+                    sameHandle &= handle == process;
+                    suppliedCapacity &= length == image.Capacity;
+                    sizes.Add(image.Capacity);
+                    if (expected.Length >= length) { length = 0; return insufficientBuffer; }
+                    image.Append(expected); length = expected.Length; return 0;
+                }, out error);
+                check(sameHandle && suppliedCapacity && sizes.SequenceEqual(pathLength < 260 ? new[] { 260 } : new[] { 260, 32768 }),
+                    "Process image lookup keeps the same handle and uses the small buffer first for path length " + pathLength);
+                check(pathLength < 32768 ? actual == expected && error == 0 : actual == null && error == insufficientBuffer,
+                    "Process image lookup preserves the existing path length limit for path length " + pathLength);
+            }
+            int attempts = 0, errorCode;
+            string denied = NativeProcessIdentity.ReadProcessImage(process, delegate(IntPtr handle, StringBuilder image, ref int length) {
+                attempts++;
+                return accessDenied;
+            }, out errorCode);
+            check(denied == null && errorCode == accessDenied && attempts == 1, "Process image lookup does not retry unrelated native errors");
+            foreach (int malformedLength in new[] { -1, 0, 2, 260 }) {
+                string malformed = NativeProcessIdentity.ReadProcessImage(process, delegate(IntPtr handle, StringBuilder image, ref int length) {
+                    image.Append('a'); length = malformedLength; return 0;
+                }, out errorCode);
+                check(malformed == null && errorCode == invalidData, "Process image lookup rejects malformed successful lengths " + malformedLength);
+            }
         }
         static void CloseRequests(Action<bool, string> check)
         {

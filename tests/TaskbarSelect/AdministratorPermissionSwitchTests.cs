@@ -20,6 +20,7 @@ namespace TaskbarSelect
             public bool Active { get { return IsActive; } }
             public bool Enabling { get { return IsEnabling; } }
             public bool Uncertain { get { return IsUncertain; } }
+            public bool ApprovalCancelled { get; private set; }
             public bool SavedApproval { get { return HasSavedApproval; } }
             public bool Remembered { get { return IsRemembered; } }
             public string Error { get { return Failure; } }
@@ -44,7 +45,7 @@ namespace TaskbarSelect
                 if (succeeded) { IsActive = IsEnabling = IsUncertain = false; }
                 return succeeded;
             }
-            public void EnableManual() { Call("Manual"); IsEnabling = true; }
+            public void EnableManual() { Call("Manual"); IsEnabling = true; ApprovalCancelled = false; }
             public void EnableRemembered() { Call("Remembered"); IsEnabling = RememberedStarts; }
             public bool Install()
             {
@@ -61,7 +62,7 @@ namespace TaskbarSelect
             }
             internal void ApproveManual() { IsEnabling = false; IsActive = true; Failure = ""; }
             internal void ApproveRemembered() { ApproveManual(); HasSavedApproval = true; }
-            internal void CancelApproval() { IsEnabling = IsActive = false; Failure = "Windows approval cancelled"; }
+            internal void CancelApproval() { IsEnabling = IsActive = false; ApprovalCancelled = true; }
             internal int Count(string name) { return Calls.Count(value => value == name); }
             internal string[] Flow { get { return Calls.Where(value => !value.StartsWith("Block:", StringComparison.Ordinal)).ToArray(); } }
         }
@@ -215,18 +216,37 @@ namespace TaskbarSelect
             using (var change = new AdministratorPermissionSwitch(backend)) {
                 change.Request(true); backend.CancelApproval(); change.Poll();
                 check(!change.Checked && !change.Busy && change.Status == "Off" && !backend.IsRemembered &&
-                    backend.Count("Install") == 0 && backend.Count("Remember:True") == 0 && change.Detail.Contains("cancelled"),
+                    backend.Count("Install") == 0 && backend.Count("Remember:True") == 0 &&
+                    change.Detail == "Windows approval was cancelled or timed out.\nTurn the switch on to try again.",
                     "Cancelled clean On confirms absence and returns unchecked without fake saved approval");
+                change.Request(true); backend.ApproveManual(); change.Poll();
+                check(change.Status == "On" && !change.Detail.Contains("cancelled") && backend.Count("Install") == 1,
+                    "Successful retry replaces the cancellation message");
             }
             backend = Approved();
             using (var change = new AdministratorPermissionSwitch(backend)) {
                 change.Request(false); backend.CancelApproval(); change.Poll();
                 check(change.Checked && !change.Busy && change.Status == "Off not confirmed" && !backend.IsRemembered &&
-                    backend.RemovalRequired && backend.Count("Remove") == 0 && change.Detail.Contains("Try switching off again"),
+                    backend.RemovalRequired && backend.Count("Remove") == 0 &&
+                    change.Detail == "Windows approval was cancelled or timed out.\nTry switching off again to remove saved approval.",
                     "Cancelled Off retains a checked retry state and the record while keeping automatic reconnect intent disabled");
                 change.Request(false); backend.ApproveManual(); change.Poll();
                 check(!change.Checked && change.Status == "Off" && backend.Count("Manual") == 2 && backend.Count("Remove") == 1,
                     "Toggling Off again retries cancelled cleanup and can finish without a separate Remove control");
+            }
+            backend = new Backend();
+            using (var change = new AdministratorPermissionSwitch(backend)) {
+                change.Request(true); backend.CancelApproval(); backend.Throws["Probe"] = 1; change.Poll();
+                check(change.Checked && change.Status == "Needs attention" && change.Detail.Contains("Switch off to check") &&
+                    !change.Detail.Contains("Turn the switch on"), "A cancelled approval with an unreadable record cannot claim a clean Off");
+            }
+            backend = new Backend();
+            using (var change = new AdministratorPermissionSwitch(backend)) {
+                change.Request(true); backend.IsEnabling = false;
+                backend.Failure = "Administrator support could not authenticate its helper. [BootstrapIdentity]";
+                change.Poll();
+                check(change.Detail.Contains(backend.Failure) && !change.Detail.Contains("cancelled"),
+                    "A helper identity failure is never described as a cancelled prompt");
             }
         }
 

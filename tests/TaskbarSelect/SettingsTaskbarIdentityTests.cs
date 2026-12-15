@@ -103,8 +103,9 @@ namespace TaskbarSelect
                     check(settings.TaskbarIdentityReady && WindowAppIdentity.Read(settingsHandle) == SettingsTaskbarIdentity.CurrentId &&
                         WindowAppIdentity.Read(helperHandle) == "", "Only the actual Settings HWND has the current explicit app identity");
 
-                    settingsMatch = NativeMatch(reader, caption);
-                    var helperMatch = NativeMatch(reader, helper.Text);
+                    var mapped = NativeMatches(reader, caption, helper.Text);
+                    settingsMatch = mapped[0];
+                    var helperMatch = mapped[1];
                     check(settingsMatch.Window == settingsHandle && settingsMatch.Owner == GetCurrentProcessId() &&
                         settingsMatch.Thread != 0 && settingsMatch.Started > 0,
                         "The native reader resolves the real Settings card to its exact live HWND, PID and thread");
@@ -163,13 +164,16 @@ namespace TaskbarSelect
             return window;
         }
 
-        static PreviewTester.Match NativeMatch(PreviewTester reader, string caption)
+        static PreviewTester.Match[] NativeMatches(PreviewTester reader, params string[] captions)
         {
-            var outer = new System.Windows.Rect(0, 0, 80, 50);
-            var body = new System.Windows.Rect(5, 5, 70, 30);
-            var match = new PreviewTester.Match { Card = new PreviewCard(outer, body, caption, default(ShellCards.PopupContext)) };
-            reader.ReadMatch(match, null);
-            return match;
+            var cards = new PreviewCard[captions.Length];
+            for (int i = 0; i < captions.Length; i++)
+                cards[i] = new PreviewCard(new System.Windows.Rect(i * 80, 0, 80, 50),
+                    new System.Windows.Rect(i * 80 + 5, 5, 70, 30), captions[i], default(ShellCards.PopupContext));
+            var map = new PreviewTester.Frame { Bounds = new System.Windows.Rect(0, 0, 80 * cards.Length, 50),
+                Items = new PreviewTester.Match[cards.Length] };
+            reader.ReadMatches(map, cards, null, delegate { return true; }, WindowCatalog.ScanWindows);
+            return map.Items;
         }
 
         static void Profiles(Action<bool, string> check)

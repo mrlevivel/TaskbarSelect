@@ -24,9 +24,8 @@ internal static class WindowCatalog
         internal bool IdentityReadable;
     }
 
-    internal static Candidate ResolveCandidate(string caption)
+    static Candidate Remember(Candidate candidate)
     {
-        var candidate = Find(caption);
         if (candidate == null) return null;
         lock (Gate)
         {
@@ -47,7 +46,7 @@ internal static class WindowCatalog
         return candidate;
     }
 
-    internal static bool IsSame(IntPtr window, string caption)
+    internal static bool IsSame(IntPtr window, string caption, WindowScan scan = null)
     {
         Candidate observed;
         lock (Gate)
@@ -56,7 +55,12 @@ internal static class WindowCatalog
         }
         if (!Fresh(observed, Stopwatch.GetTimestamp()) ||
             !String.Equals(observed.Caption, caption, StringComparison.Ordinal)) return false;
-        var current = Find(caption);
+        // Click-time validation must use a new enumeration and must not refresh
+        // the observed lifetime it is validating.
+        var query = new CaptionBatch();
+        query.Request(caption);
+        if (!query.Scan(scan ?? ScanWindows, null)) return false;
+        var current = query.Unique(caption);
         return current != null && Fresh(observed, Stopwatch.GetTimestamp()) &&
             SameLifetime(observed, current);
     }
@@ -108,60 +112,122 @@ internal static class WindowCatalog
         return true;
     }
 
-    // The caller supplies the caption of a verified native thumbnail card.
-    internal static Candidate Choose(IEnumerable<Candidate> candidates, string caption)
+    internal delegate bool WindowScan(CaptionBatch query, Func<bool> current);
+
+    // One short-lived query per uncached popup. Never retain unrelated window
+    // titles. Rejection is sticky, including when an unreadable match came first.
+    internal sealed class CaptionBatch
     {
-        if (!ValidCaption(caption)) return null;
-        Candidate match = null;
-        foreach (var candidate in candidates)
+        static readonly Candidate Ambiguous = new Candidate();
+        readonly Dictionary<string, Candidate> matches = new Dictionary<string, Candidate>(StringComparer.Ordinal);
+        readonly HashSet<int> lengths = new HashSet<int>();
+        Dictionary<IntPtr, string> windowTitles;
+        int requested;
+        long captured;
+        internal int BufferSize { get; private set; }
+
+        internal void Request(string caption)
         {
-            if (!String.Equals(candidate.Caption, caption, StringComparison.Ordinal)) continue;
-            if (!candidate.IdentityReadable || match != null) return null;
-            match = candidate;
+            if (!ValidCaption(caption)) return;
+            Candidate previous;
+            if (matches.TryGetValue(caption, out previous))
+            {
+                if (previous != Ambiguous) requested--;
+                matches[caption] = Ambiguous;
+                return;
+            }
+            matches.Add(caption, null);
+            requested++;
+            lengths.Add(caption.Length);
+            // One spare character distinguishes a truncated prefix from an exact match.
+            BufferSize = Math.Max(BufferSize, caption.Length + 2);
         }
-        return match;
+
+        internal bool WantsLength(int length) { return lengths.Contains(length); }
+
+        internal bool Wants(string caption)
+        {
+            Candidate previous;
+            return caption != null && matches.TryGetValue(caption, out previous) && previous != Ambiguous;
+        }
+
+        internal void Record(Candidate candidate)
+        {
+            Candidate previous;
+            if (candidate.Caption == null || !matches.TryGetValue(candidate.Caption, out previous)) return;
+            if (previous != null || !candidate.IdentityReadable)
+            {
+                matches[candidate.Caption] = Ambiguous;
+                return;
+            }
+
+            // Reject both titles before either can update lifetime observations.
+            // Cached frames can then only copy already unique HWNDs or drop them.
+            if (windowTitles != null)
+            {
+                string other;
+                if (windowTitles.TryGetValue(candidate.Window, out other))
+                {
+                    matches[other] = matches[candidate.Caption] = Ambiguous;
+                    return;
+                }
+                windowTitles.Add(candidate.Window, candidate.Caption);
+            }
+            matches[candidate.Caption] = candidate;
+        }
+
+        internal bool Scan(WindowScan enumerate, Func<bool> current)
+        {
+            if (requested == 0) return true;
+            if (requested > 1) windowTitles = new Dictionary<IntPtr, string>(requested);
+            if ((current != null && !current()) || !enumerate(this, current) || (current != null && !current()))
+                return false;
+            captured = Stopwatch.GetTimestamp();
+            return true;
+        }
+
+        internal Candidate Unique(string caption)
+        {
+            Candidate candidate;
+            if (captured == 0 || caption == null || !matches.TryGetValue(caption, out candidate) ||
+                candidate == null || candidate == Ambiguous) return null;
+            candidate.Captured = captured;
+            return candidate;
+        }
+
+        internal Candidate Resolve(string caption) { return Remember(Unique(caption)); }
     }
 
-    static Candidate Find(string caption)
+    internal static bool ScanWindows(CaptionBatch query, Func<bool> current)
     {
-        if (!ValidCaption(caption)) return null;
         IVirtualDesktopManager desktops = null;
         try
         {
             desktops = (IVirtualDesktopManager)Activator.CreateInstance(Type.GetTypeFromCLSID(DesktopManagerClass));
-            var candidates = new List<Candidate>();
-            var buffer = new StringBuilder(caption.Length + 2);
-            if (!EnumWindows(delegate(IntPtr window, IntPtr data)
+            var buffer = new StringBuilder(query.BufferSize);
+            return EnumWindows(delegate(IntPtr window, IntPtr data)
             {
-                if (GetWindowText(window, buffer, buffer.Capacity) == caption.Length &&
-                    String.Equals(buffer.ToString(), caption, StringComparison.Ordinal) &&
-                    IsTaskWindow(window))
+                if (current != null && !current()) return false;
+                int length = GetWindowText(window, buffer, buffer.Capacity);
+                if (!query.WantsLength(length)) return true;
+                string caption = buffer.ToString();
+                if (!query.Wants(caption) || !IsTaskWindow(window)) return true;
+                int cloaked;
+                if (DwmGetWindowAttribute(window, 14, out cloaked, sizeof(int)) != 0)
+                    query.Record(new Candidate { Caption = caption });
+                else if (cloaked == 0)
                 {
-                    bool current;
-                    int cloaked;
-                    int cloakResult = DwmGetWindowAttribute(window, 14, out cloaked, sizeof(int));
-                    if (cloakResult != 0)
-                    {
-                        candidates.Add(new Candidate { Caption = caption });
-                    }
-                    else if (cloaked == 0)
-                    {
-                        int desktopResult = desktops.IsWindowOnCurrentVirtualDesktop(window, out current);
-                        if (desktopResult != 0)
-                            candidates.Add(new Candidate { Caption = caption });
-                        else if (current)
-                            candidates.Add(ReadIdentity(window, caption, desktops));
-                    }
+                    bool onDesktop;
+                    if (desktops.IsWindowOnCurrentVirtualDesktop(window, out onDesktop) != 0)
+                        query.Record(new Candidate { Caption = caption });
+                    else if (onDesktop)
+                        query.Record(ReadIdentity(window, caption, desktops));
                 }
                 return true;
-            }, IntPtr.Zero)) return null;
-            var selected = Choose(candidates, caption);
-            if (selected == null) return null;
-            selected.Captured = Stopwatch.GetTimestamp();
-            return selected;
+            }, IntPtr.Zero);
         }
-        catch (COMException) { return null; }
-        catch (InvalidCastException) { return null; }
+        catch (COMException) { return false; }
+        catch (InvalidCastException) { return false; }
         finally { if (desktops != null) Marshal.ReleaseComObject(desktops); }
     }
 

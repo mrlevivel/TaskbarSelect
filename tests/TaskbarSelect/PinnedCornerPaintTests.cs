@@ -75,7 +75,7 @@ namespace TaskbarSelect
         static void Reservation(Action<bool, string> check)
         {
             foreach (int dpi in new[] { 96, 144 }) foreach (FocusIndicatorMode mode in new[] { FocusIndicatorMode.MutedFrame, FocusIndicatorMode.InsetEdge })
-                foreach (int finish in new[] { 0, 1 }) foreach (int lighting in new[] { 0, 1, 2, 3 }) {
+                foreach (int finish in new[] { 0, 1 }) foreach (int lighting in new[] { 0, 1, 2, 3, 4, 5, 6 }) {
                     var target = Target(dpi, (8 * dpi + 48) / 96);
                     target.Frame = new Rectangle(-80, -40, 180, 130);
                     var ordinary = FocusIndicatorVisual.Create(target, mode, "Forest Green", true, false, lighting, finish);

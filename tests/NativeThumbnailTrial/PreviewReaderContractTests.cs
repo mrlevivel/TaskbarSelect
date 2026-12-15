@@ -210,6 +210,132 @@ internal static class PreviewReaderContractTests
         Require(PreviewTester.EligibleForIntegration(match, excluded, false), "With administrator support off, retain the native focus path for elevation");
     }
 
+    static WindowCatalog.Candidate FixtureWindow(int handle, string caption)
+    {
+        return new WindowCatalog.Candidate { Window = new IntPtr(handle), Caption = caption, Process = 10,
+            Thread = 20, Started = 30, ClassName = "FixtureWindow", IdentityReadable = true };
+    }
+
+    static PreviewCard[] FixtureCards(params string[] captions)
+    {
+        var cards = new PreviewCard[captions.Length];
+        for (int i = 0; i < captions.Length; i++)
+            cards[i] = new PreviewCard(new Rect(i * 100, 0, 100, 100), new Rect(i * 100 + 10, 20, 80, 70),
+                captions[i], default(ShellCards.PopupContext));
+        return cards;
+    }
+
+    static PreviewTester.Frame EmptyFrame(PreviewCard[] cards)
+    {
+        return new PreviewTester.Frame { Bounds = new Rect(0, 0, cards.Length * 100, 100),
+            Items = new PreviewTester.Match[cards.Length] };
+    }
+
+    // No HWND queries or shell hooks. Only the native enumeration boundary is
+    // replaced, so group planning, ambiguity, observation and revalidation run.
+    static void VerifyBatchedReader()
+    {
+        using (var wake = new AutoResetEvent(false))
+        {
+            var reader = UnhookedReader(wake);
+            reader.SetConsumers(true, true);
+            int generation = (int)ReaderField("generation").GetValue(reader);
+            Func<bool> current = () => reader.ReaderActive && generation == (int)ReaderField("generation").GetValue(reader);
+            var cards = FixtureCards("A", "a", "Longer caption", "D", "E", "F", "G", "H");
+            var map = EmptyFrame(cards);
+            int scans = 0;
+            int matched = reader.ReadMatches(map, cards, null, current, delegate(WindowCatalog.CaptionBatch query, Func<bool> valid)
+            {
+                scans++;
+                Require(valid() && query.BufferSize == "Longer caption".Length + 2 &&
+                    !query.WantsLength(query.BufferSize - 1), "A truncated longer title cannot match a requested prefix");
+                for (int i = cards.Length - 1; i >= 0; i--)
+                {
+                    Require(query.Wants(cards[i].Caption), "One enumeration receives every requested title");
+                    query.Record(FixtureWindow(6000 + i, cards[i].Caption));
+                }
+                return true;
+            });
+            Require(scans == 1 && matched == cards.Length, "Eight uncached unique titles need one enumeration");
+            for (int i = 0; i < cards.Length; i++)
+                Require(map.Items[i].Window == new IntPtr(6000 + i) && map.Items[i].Started == 30,
+                    "Card order and case-sensitive title matching survive reversed window order");
+
+            int clickScans = 0;
+            WindowCatalog.WindowScan verify = delegate(WindowCatalog.CaptionBatch query, Func<bool> valid)
+            {
+                clickScans++;
+                Require(query.Wants("A") && !query.Wants("a"), "Click validation requests only the original caption");
+                var candidate = FixtureWindow(6000, "A");
+                if (clickScans == 2) candidate.Started++;
+                query.Record(candidate);
+                if (clickScans == 3) query.Record(FixtureWindow(6020, "A"));
+                return true;
+            };
+            Require(WindowCatalog.IsSame(new IntPtr(6000), "A", verify) &&
+                !WindowCatalog.IsSame(new IntPtr(6000), "A", verify) &&
+                !WindowCatalog.IsSame(new IntPtr(6000), "A", verify) && clickScans == 3,
+                "Every click validation rescans and rejects a changed process lifetime or a new duplicate");
+
+            cards = FixtureCards("Twin", "Twin", "Independent", "Two windows", "Unreadable first", "Unreadable last",
+                "", "Bad\ncaption", new string('x', 1024), "Same HWND 1", "Same HWND 2", "Reused");
+            map = EmptyFrame(cards);
+            matched = reader.ReadMatches(map, cards, null, current, delegate(WindowCatalog.CaptionBatch query, Func<bool> valid)
+            {
+                Require(!query.Wants("Twin") && !query.Wants("") && !query.Wants("Bad\ncaption") &&
+                    !query.Wants(cards[8].Caption), "Ambiguous and invalid card titles are never queried");
+                query.Record(FixtureWindow(6100, "Independent"));
+                query.Record(FixtureWindow(6101, "Two windows"));
+                query.Record(FixtureWindow(6102, "Two windows"));
+                query.Record(new WindowCatalog.Candidate { Caption = "Unreadable first" });
+                query.Record(FixtureWindow(6103, "Unreadable first"));
+                query.Record(FixtureWindow(6104, "Unreadable last"));
+                query.Record(new WindowCatalog.Candidate { Caption = "Unreadable last" });
+                query.Record(FixtureWindow(6105, "Same HWND 1"));
+                var conflict = FixtureWindow(6105, "Same HWND 2");
+                conflict.Thread++;
+                query.Record(conflict);
+                var reused = FixtureWindow(6000, "Reused");
+                reused.Thread++;
+                query.Record(reused);
+                return true;
+            });
+            Require(matched == 1 && At(map, 210, 20, true).Window == new IntPtr(6100),
+                "An independent neighbor still resolves when other titles or identities are ambiguous");
+            for (int i = 0; i < cards.Length; i++)
+                if (i != 2) Require(map.Items[i].Card == cards[i] && At(map, i * 100 + 10, 20) == null,
+                    "Unresolved, repeated and invalid identities retain their occupied rectangles");
+
+            WindowCatalog.WindowScan forbidden = delegate { throw new InvalidOperationException("Unexpected enumeration"); };
+            Require(!WindowCatalog.IsSame(new IntPtr(6105), "Same HWND 1", forbidden) &&
+                !WindowCatalog.IsSame(new IntPtr(6105), "Same HWND 2", forbidden),
+                "A conflicting handle cannot publish either identity as a click observation");
+            cards = FixtureCards("Duplicate", "Duplicate", " ", "");
+            map = EmptyFrame(cards);
+            Require(reader.ReadMatches(map, cards, null, current, forbidden) == 0,
+                "No desktop enumeration for a group with no usable unique captions");
+            cards = FixtureCards("Partial");
+            map = EmptyFrame(cards);
+            Require(reader.ReadMatches(map, cards, null, current, delegate(WindowCatalog.CaptionBatch query, Func<bool> valid)
+            {
+                query.Record(FixtureWindow(6200, "Partial"));
+                return false;
+            }) == 0 && At(map, 10, 20) == null && !WindowCatalog.IsSame(new IntPtr(6200), "Partial", forbidden),
+                "Failed enumeration discards partial results before recording any observation");
+            Require(reader.ReadMatches(EmptyFrame(cards), cards, map, current, forbidden) == 0,
+                "A cached unresolved frame skips enumeration");
+            Require(reader.ReadMatches(EmptyFrame(cards), cards, null, current, delegate(WindowCatalog.CaptionBatch query, Func<bool> valid)
+            {
+                query.Record(FixtureWindow(6201, "Partial"));
+                reader.SetConsumers(false, false);
+                reader.SetConsumers(true, true);
+                Require(!valid(), "A pause and resume invalidate the in-flight group generation");
+                return true;
+            }) < 0 && !WindowCatalog.IsSame(new IntPtr(6201), "Partial", forbidden),
+                "A cancelled enumeration cannot publish an old frame or refresh click evidence");
+        }
+    }
+
     static void VerifyCandidateProcessLifetime()
     {
         const string caption = "Native thumbnail process lifetime fixture";
@@ -270,6 +396,7 @@ internal static class PreviewReaderContractTests
             "The handoff must preserve distinct click and cancellation sequences");
         VerifyRightClickEligibility();
         VerifyReaderDemand();
+        VerifyBatchedReader();
         VerifyCandidateProcessLifetime();
         VerifyInputSiteTransition();
         Console.WriteLine("Native thumbnail reader contract checks passed.");

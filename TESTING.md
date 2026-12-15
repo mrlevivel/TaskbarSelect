@@ -1,5 +1,13 @@
 # Testing Taskbar Select
 
+## Beta 23
+
+The setup checks cover fresh and existing profiles, drafts, skipping setup, monitor identity and a layout change before Finish. Display tests separate the saved choice from whether Explorer is ready. Shortcut tests cover the master switch, modifier selection, keyboard capture, disabled bindings and conflicts. The Apps checks cover closed and running apps, stale search results and saved rules.
+
+Appearance checks exercise preset and custom colors, canceling a preview, focus and hover colors, reduced animation, lighting and repeated repaints. Ghost Bar checks cover sensitivity bounds and its preview. Movement and thumbnail checks include competing input, ambiguous titles, minimized windows, relative sizing, Undo and recovery.
+
+For a release, compare the installed build with the published beta 22 baseline, including the companion DLL. Use existing profiles with renamed monitors, custom keys, disabled shortcuts and exclusions, and verify a fresh profile separately. Run the installer and administrator checks in their intended disposable environments. A profile migration test alone cannot verify a real update or Windows consent prompts.
+
 ## Beta 22
 
 The thumbnail tests cover first hover, duplicate titles alongside a unique title, and right-click handling when Explorer exposes or omits the activation action. Minimized-window tests cover delayed restores, other input during the wait, and moving the selected window only once. Ghost Bar tests cover turning the focus frame off while a preview is open. The package checks compare all nine portable files with their build inputs.
@@ -45,7 +53,7 @@ Ordinary self-tests do not change Explorer taskbars. Dedicated startup, lifecycl
 
 ## Voluntary physical checks
 
-Use the [beta tester guide](docs/BETA_TEST_GUIDE.md) for taskbar visibility, ordinary and grouped taskbar moves, Ghost Bar, search, shortcuts, minimize and Undo, pin cues, appearance and optional administrator support.
+Use the [beta tester guide](https://github.com/mrlevivel/TaskbarSelect/blob/main/docs/BETA_TEST_GUIDE.md) for taskbar visibility, ordinary and grouped taskbar moves, Ghost Bar, search, shortcuts, minimize and Undo, pin cues, appearance and optional administrator support.
 
 Most physical experience is on one four-monitor Windows 11 PC. Different Windows builds, physical scaling combinations, stacked/disconnected displays, prolonged lock/wake, other protected apps and different-account UAC still need broader testing. Synthetic geometry passes describe their fixtures rather than every hardware arrangement.
 

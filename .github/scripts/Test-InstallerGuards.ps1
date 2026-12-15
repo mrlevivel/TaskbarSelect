@@ -149,6 +149,11 @@ Check $true 'The beta.22 release tag is accepted'
 Assert-InstallerSmokeMode -Version '1.0.0-beta.22' -CandidateVersion '1.0.0-beta.22' -Ref 'refs/heads/main' -EventName 'workflow_dispatch'
 Check $true 'The explicit production beta.22 branch candidate is accepted'
 Check ((Get-InstallerPreviousVersion -Filename 'TaskbarSelect-1.0.0-beta.21-Setup.exe' -Version '1.0.0-beta.22') -ceq '1.0.0-beta.21') 'Beta.22 accepts the actual beta.21 predecessor'
+Assert-InstallerSmokeMode -Version '1.0.0-beta.23' -Ref 'refs/tags/v1.0.0-beta.23' -EventName 'push'
+Check $true 'The beta.23 release tag is accepted'
+Assert-InstallerSmokeMode -Version '1.0.0-beta.23' -CandidateVersion '1.0.0-beta.23' -Ref 'refs/heads/main' -EventName 'workflow_dispatch'
+Check $true 'The explicit production beta.23 branch candidate is accepted'
+Check ((Get-InstallerPreviousVersion -Filename 'TaskbarSelect-1.0.0-beta.22-Setup.exe' -Version '1.0.0-beta.23') -ceq '1.0.0-beta.22') 'Beta.22 accepts the actual beta.22 predecessor'
 foreach ($pair in @(
     @{ Current = '1.0.0-beta.12'; Previous = '1.0.0-beta.11'; Directory = 'TaskbarSelect-beta11-baseline'; Setup = '105954c65f0fea42dec5f3be19df43226bc874a41025b3e31eeffb5eefd85c01'; Checksums = '3056e5e803505bcb8c6ac116706d1d16d406d98ddc863ba5782c43721d552b0e' },
     @{ Current = '1.0.0-beta.13'; Previous = '1.0.0-beta.12'; Directory = 'TaskbarSelect-beta12-baseline'; Setup = '7edfb663b07bdf8773302aad28650ffa472ea5538c5937664aaceb6951c4ea68'; Checksums = '5f948f76cf4baf3aa2b649494dd4103deb58cd1d3439d751c857e3f1e2a489ae' },
@@ -160,13 +165,14 @@ foreach ($pair in @(
     @{ Current = '1.0.0-beta.19'; Previous = '1.0.0-beta.18'; Directory = 'TaskbarSelect-beta18-baseline'; Setup = '0b066ee454e1e5b3b2ba251372c24a773ba288f4e635044b07bf7aeb3531e5f5'; Checksums = '018804cf469ebc657881b1d7185e1ab1adb0d1a8c81ce72398ceca96149261f8' },
     @{ Current = '1.0.0-beta.20'; Previous = '1.0.0-beta.19'; Directory = 'TaskbarSelect-beta19-baseline'; Setup = '0e51d38ed30592c03bc51836145467d5de057c00f402acf785ff946da0b59859'; Checksums = '4d7b0c091256f307f3981a798ed776de281817797b35be36e9ad3ad4108b5e01' },
     @{ Current = '1.0.0-beta.21'; Previous = '1.0.0-beta.20'; Directory = 'TaskbarSelect-beta20-baseline'; Setup = 'a5b25075b4d05e611e5c2d6d7f35b09a58a525cd1f4fe2a8438a72574ee48edf'; Checksums = '13753d286ff37c414bad35e81edafa6c9d57b22c397148186ca579187b0bf1db' },
-    @{ Current = '1.0.0-beta.22'; Previous = '1.0.0-beta.21'; Directory = 'TaskbarSelect-beta21-baseline'; Setup = '163a8721f36ac4bd74cc7e5ca78b86aa852e5c31358b729965fe6c5fb60435e0'; Checksums = 'dca5aca69abc7c86f83128790e4ef8db4c733d166a62bd36d7648fc0d260221c' }
+    @{ Current = '1.0.0-beta.22'; Previous = '1.0.0-beta.21'; Directory = 'TaskbarSelect-beta21-baseline'; Setup = '163a8721f36ac4bd74cc7e5ca78b86aa852e5c31358b729965fe6c5fb60435e0'; Checksums = 'dca5aca69abc7c86f83128790e4ef8db4c733d166a62bd36d7648fc0d260221c' },
+    @{ Current = '1.0.0-beta.23'; Previous = '1.0.0-beta.22'; Directory = 'TaskbarSelect-beta22-baseline'; Setup = '53f3c1fbd0e510f37afc472847e023ec7f9efbf96275234d0c4d1f6f39bca22f'; Checksums = '6d31f9720310c03df038eeb63da80ecc2974d901a81a9594a7bf05f03ef76e71' }
 )) {
     $baseline = Get-InstallerLifecycleBaseline -Version $pair.Current
     Check ($baseline.Version -ceq $pair.Previous -and $baseline.Directory -ceq $pair.Directory -and $baseline.Filename -ceq ('TaskbarSelect-' + $pair.Previous + '-Setup.exe')) 'Production baseline selection binds the exact released predecessor and fixed filenames'
     $releaseTag = if ($pair.Current -ceq '1.0.0-beta.17') { 'ci-upgrade-baseline-beta16' } else { 'v' + $pair.Previous }
     Check ($baseline.ReleaseTag -ceq $releaseTag) 'Each baseline uses only its explicit release tag'
-    if ($pair.Current -cin @('1.0.0-beta.19', '1.0.0-beta.20', '1.0.0-beta.21', '1.0.0-beta.22')) {
+    if ($pair.Current -cin @('1.0.0-beta.19', '1.0.0-beta.20', '1.0.0-beta.21', '1.0.0-beta.22', '1.0.0-beta.23')) {
         Check ($baseline.PublicReleaseBase -ceq ('https://github.com/mrlevivel/TaskbarSelect/releases/download/v' + $pair.Previous + '/')) 'The installer gate pins the public predecessor independently of the validation repository'
     } else {
         Check ($null -eq $baseline.PSObject.Properties['PublicReleaseBase']) 'Historical baselines retain their original download policies'
@@ -178,7 +184,7 @@ foreach ($pair in @(
     Reject { Assert-InstallerLifecycleBaseline -Version $pair.Current -PreviousVersion $pair.Previous -SetupHash $pair.Setup -ChecksumsHash ('0' * 64) } 'A different checksum asset is rejected'
 }
 Reject { Assert-InstallerLifecycleBaseline -Version '1.0.0-beta.13' -PreviousVersion '1.0.0-beta.12' -SetupHash '180421485127d0faf393889e35a80ef53cd40a1cc0dae64316e89b2b4e975590' -ChecksumsHash 'cef286c7ad36c5ded6afc82adeadf7a99ec01c3ea5594e9fda19dc9661b61b08' } 'The fixed UNVALIDATED beta.12 diagnostic donor cannot substitute for the published release'
-foreach ($unsupported in @('', '1.0.0-beta.11', '1.0.0-beta.23', '1.0.0-beta.013', '1.0.0-beta.015', '1.0.0-beta.016', '1.0.0-beta.017', '1.0.0-beta.018', '1.0.0-beta.019', '1.0.0-beta.020', '1.0.0-beta.021', '1.0.0-beta.022', '1.0.0-beta.13-test', '1.0.0-beta.14-test', '1.0.0-beta.15-test', '1.0.0-beta.16-test', '1.0.0-beta.17-test', '1.0.0-beta.18-test', '1.0.0-beta.19-test', '1.0.0-beta.20-test', '1.0.0-beta.21-test', '1.0.0-beta.22-test', '1.0.0-beta.15-persistent-test', '1.0.0-BETA.13', '1.0.0-BETA.15', '1.0.0-BETA.16', '1.0.0-BETA.17', '1.0.0-BETA.18', '1.0.0-BETA.19', '1.0.0-BETA.20', '1.0.0-BETA.21', '1.0.0-BETA.22')) {
+foreach ($unsupported in @('', '1.0.0-beta.11', '1.0.0-beta.24', '1.0.0-beta.013', '1.0.0-beta.015', '1.0.0-beta.016', '1.0.0-beta.017', '1.0.0-beta.018', '1.0.0-beta.019', '1.0.0-beta.020', '1.0.0-beta.021', '1.0.0-beta.022', '1.0.0-beta.023', '1.0.0-beta.13-test', '1.0.0-beta.14-test', '1.0.0-beta.15-test', '1.0.0-beta.16-test', '1.0.0-beta.17-test', '1.0.0-beta.18-test', '1.0.0-beta.19-test', '1.0.0-beta.20-test', '1.0.0-beta.21-test', '1.0.0-beta.22-test', '1.0.0-beta.23-test', '1.0.0-beta.15-persistent-test', '1.0.0-BETA.13', '1.0.0-BETA.15', '1.0.0-BETA.16', '1.0.0-BETA.17', '1.0.0-BETA.18', '1.0.0-BETA.19', '1.0.0-BETA.20', '1.0.0-BETA.21', '1.0.0-BETA.22', '1.0.0-BETA.23')) {
     Reject { Get-InstallerLifecycleBaseline -Version $unsupported } 'Unknown, noncanonical and test artifact versions cannot select a production baseline'
 }
 Reject { Assert-InstallerSmokeMode -Version '1.0.0-beta.13' -Ref 'refs/tags/v1.0.0-beta.12' -EventName 'push' } 'The old tag cannot admit beta.13'
@@ -195,7 +201,7 @@ foreach ($previous in @('1.0.0-beta.7', '1.0.0-beta.11', '1.0.0-beta.12', '1.0.0
 Reject { Test-InstallerLegacyPersistentProfile -PreviousVersion '1.0.0-beta.12-persistent-test' } 'Unknown persistent schema markers fail closed'
 $installerRoot = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\..'))
 $standaloneInstaller = [IO.File]::ReadAllText((Join-Path $PSScriptRoot 'Test-Installer.ps1'))
-Check ($standaloneInstaller -cmatch "if \(\`$version -cin @\('1\.0\.0-beta\.12', '1\.0\.0-beta\.13', '1\.0\.0-beta\.14', '1\.0\.0-beta\.15', '1\.0\.0-beta\.16', '1\.0\.0-beta\.17', '1\.0\.0-beta\.18', '1\.0\.0-beta\.19', '1\.0\.0-beta\.20', '1\.0\.0-beta\.21', '1\.0\.0-beta\.22'\)\) \{\s*\`$baselineSpec = Get-InstallerLifecycleBaseline -Version \`$version") 'The standalone production installer gate also requires the pinned released predecessor'
+Check ($standaloneInstaller -cmatch "if \(\`$version -cin @\('1\.0\.0-beta\.12', '1\.0\.0-beta\.13', '1\.0\.0-beta\.14', '1\.0\.0-beta\.15', '1\.0\.0-beta\.16', '1\.0\.0-beta\.17', '1\.0\.0-beta\.18', '1\.0\.0-beta\.19', '1\.0\.0-beta\.20', '1\.0\.0-beta\.21', '1\.0\.0-beta\.22', '1\.0\.0-beta\.23'\)\) \{\s*\`$baselineSpec = Get-InstallerLifecycleBaseline -Version \`$version") 'The standalone production installer gate also requires the pinned released predecessor'
 $installerSource = [IO.File]::ReadAllText((Join-Path $installerRoot 'installer\installer.iss'))
 $installerPolicy = [IO.File]::ReadAllText((Join-Path $installerRoot 'installer\InstallerLifecycle.iss'))
 Assert-InstallerLifecycleSource -Installer $installerSource -Policy $installerPolicy

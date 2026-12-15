@@ -50,7 +50,40 @@ namespace TaskbarSelect
             }
         }
         internal static void Run(Action<bool, string> check)
-        { Matrix(check); Flow(check); RevealAndCache(check); Clipping(check); LegacyAndInvalid(check); }
+        { Matrix(check); Flow(check); RevealAndCache(check); Clipping(check); LegacyAndInvalid(check); PickerCache(check); }
+        static void PickerCache(Action<bool, string> check)
+        {
+            foreach (int dpi in new[] { 96, 144, 192 })
+            foreach (bool dark in new[] { false, true })
+            foreach (int finish in new[] { 0, 1 })
+            foreach (FocusLightingMode light in Enum.GetValues(typeof(FocusLightingMode))) {
+                if (!FocusAppearance.UsesLightingRenderer(light)) continue;
+                var target = Target(dpi);
+                target.Identity = null;
+                var first = FocusIndicatorVisual.Create(target, FocusIndicatorMode.InsetEdge, "Blaze Orange", dark, false, (int)light, finish);
+                using (var cache = new FocusIndicatorLightingRenderer(first)) {
+                    var buffer = cache.Render(1, 0);
+                    foreach (var accent in new[] { "#134594", "#FBEFF1", "#FF0080" })
+                    foreach (bool hover in new[] { false, true }) {
+                        var settings = new Settings { AccentPreset = accent, FocusIndicatorStyle = 2, FocusIndicatorFinish = finish,
+                            FocusIndicatorLighting = (int)light };
+                        var value = hover ? ShelfPeek.CreatePreviewFrame(target, settings, dark, true) :
+                            FocusIndicatorVisual.Create(target, FocusIndicatorMode.InsetEdge, accent, dark, false, (int)light, finish);
+                        cache.RecolorSample(value);
+                        var actual = cache.Render(1, 0);
+                        using (var fresh = FocusIndicatorPaint.Render(value, 1, 0))
+                            check(Object.ReferenceEquals(buffer, actual) && Same(Pixels(fresh), Pixels(actual)),
+                                "Picker reuses the buffer and matches every independently rendered pixel " + dpi + "/" + dark + "/" +
+                                finish + "/" + light + "/" + accent + "/" + hover);
+                    }
+                    var different = first.Copy();
+                    different.Target.Frame = Rectangle.Inflate(target.Frame, 1, 0);
+                    bool refused = false;
+                    try { cache.RecolorSample(different); } catch (InvalidOperationException) { refused = true; }
+                    check(refused, "Resized samples cannot reuse stale geometry");
+                }
+            }
+        }
         static void Matrix(Action<bool, string> check)
         {
             foreach (int dpi in new[] { 96, 120, 192, 768 }) foreach (bool dark in new[] { false, true })

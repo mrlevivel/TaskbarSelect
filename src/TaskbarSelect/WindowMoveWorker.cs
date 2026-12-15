@@ -177,11 +177,47 @@ namespace TaskbarSelect
                     MinPosition = new WindowHistory.Point { X = values[2], Y = values[3] },
                     MaxPosition = new WindowHistory.Point { X = values[4], Y = values[5] },
                     NormalPosition = new Native.Rect { Left = values[6], Top = values[7], Right = values[8], Bottom = values[9] } };
-                succeeded = SetWindowPlacement(window, ref placement);
+                succeeded = ApplyPlacement(window, process, started, deadline, placement);
             } else if (operation == 2) succeeded = SetForegroundWindow(window);
             else succeeded = PostMessage(window, 0x0010, IntPtr.Zero, IntPtr.Zero);
             return succeeded ? 1 : 2;
         }
+        internal static bool RestoreReverted(WindowHistory.Placement before, WindowHistory.Placement requested,
+            WindowHistory.Placement after)
+        {
+            // Only a normal restore that synchronously went straight back to
+            // the original floating rectangle. Respect an app's own new size.
+            return before.ShowCommand == 2 && (before.Flags & 2) == 0 && requested.ShowCommand == 1 &&
+                after.ShowCommand == 1 && !AreaPolicy.Equal(before.NormalPosition, requested.NormalPosition) &&
+                AreaPolicy.Equal(before.NormalPosition, after.NormalPosition);
+        }
+
+        static bool ApplyPlacement(IntPtr window, uint process, long started, long deadline, WindowHistory.Placement placement)
+        {
+            if (placement.ShowCommand != 1 || AdministratorPayloadEntry.IsPayloadProcess || !NativeProcessIdentity.CurrentIsStandardUser)
+                return SetWindowPlacement(window, ref placement);
+            var before = WindowHistory.ReadPlacement(window);
+            var foreground = FocusedWindowNative.Foreground();
+            if (Stopwatch.GetTimestamp() >= deadline || !SetWindowPlacement(window, ref placement)) return false;
+            if (!before.HasValue || before.Value.ShowCommand != 2) return true;
+
+            // WinForms can overwrite the requested bounds inside WM_SIZE.
+            // Finish the very same placement before returning to the caller,
+            // without a second launch, activation, or delayed retry. The
+            // controller still checks the result and owns any other refit.
+            var after = WindowHistory.ReadPlacement(window);
+            if (!after.HasValue || !RestoreReverted(before.Value, placement, after.Value)) return true;
+            uint owner;
+            var current = FocusedWindowNative.Foreground();
+            if ((current != window && current != foreground) || !Native.IsWindowVisible(window) ||
+                NativeProcessIdentity.Started(process) != started ||
+                GetWindowThreadProcessId(window, out owner) == 0 || owner != process || Stopwatch.GetTimestamp() >= deadline)
+                return true;
+            placement.ShowCommand = 4; // SW_SHOWNOACTIVATE
+            SetWindowPlacement(window, ref placement);
+            return true;
+        }
+
         internal static bool StateIdentity(FocusedWindowSnapshot original, FocusedWindowSnapshot current)
         { return WindowStatePolicy.SameIdentity(original, current); }
         internal static int StateOperation(int operation, IntPtr window, uint process, long started, long deadline,
@@ -233,7 +269,11 @@ namespace TaskbarSelect
                 finally { input.Complete = true; }
             });
             reader.IsBackground = true; reader.Name = "Window move authorization"; reader.Start();
-            while (!input.Complete && Stopwatch.GetTimestamp() < deadline) Thread.Sleep(5);
+            // The caller usually sends the token before managed startup finishes.
+            // Wake on the read itself instead of losing a scheduler tick per move.
+            long remaining = deadline - Stopwatch.GetTimestamp();
+            if (remaining > 0 && !input.Complete)
+                reader.Join((int)Math.Min(Int32.MaxValue, Math.Ceiling(remaining * 1000.0 / Stopwatch.Frequency)));
             // A failed launch can leave stdin open without giving the parent a
             // process handle. This child still expires without ever invoking USER.
             return input.Complete && input.Accepted && Stopwatch.GetTimestamp() < deadline;
@@ -354,7 +394,23 @@ namespace TaskbarSelect
                 Application.DoEvents();
                 if (Stopwatch.GetTimestamp() >= deadline) return Finish(lease, Outcome.TimedOut);
                 if (!Valid(stillValid)) return Finish(lease, Outcome.Cancelled);
-                Thread.Sleep(5);
+                WaitForProgress(lease);
+            }
+        }
+        static void WaitForProgress(Lease lease)
+        {
+            // Keep the existing short cancellation and message-pump interval,
+            // but wake as soon as launch, output or process exit completes.
+            Process child;
+            lock (lease.Gate) {
+                if (lease.LaunchFailed || (lease.Ready && !lease.Authorized)) return;
+                if (!lease.CollectorComplete) { Monitor.Wait(lease.Gate, 5); return; }
+                child = lease.Child;
+            }
+            if (child != null) {
+                try { child.WaitForExit(5); }
+                catch (InvalidOperationException) { }
+                catch (Win32Exception) { }
             }
         }
         static void Launch(Lease lease, string arguments)
@@ -371,7 +427,10 @@ namespace TaskbarSelect
                 var input = child.StandardInput;
                 lock (lease.Gate) lease.Input = input;
                 var reader = child.StandardOutput;
-                lock (lease.Gate) { lease.Reader = reader; lease.Ready = true; lease.LaunchComplete = true; }
+                lock (lease.Gate) {
+                    lease.Reader = reader; lease.Ready = true; lease.LaunchComplete = true;
+                    Monitor.Pulse(lease.Gate);
+                }
                 // Never use ReadLine, whose buffering is unbounded. Mutation
                 // operations retain their original three-byte token protocol;
                 // a minimum-size query has a separate capped numeric payload.
@@ -405,7 +464,10 @@ namespace TaskbarSelect
             }
             finally {
                 bool retired;
-                lock (lease.Gate) { lease.LaunchComplete = true; lease.CollectorComplete = true; retired = lease.Retired; }
+                lock (lease.Gate) {
+                    lease.LaunchComplete = true; lease.CollectorComplete = true; retired = lease.Retired;
+                    Monitor.Pulse(lease.Gate);
+                }
                 if (retired) { Kill(lease); StartCleanup(lease); }
             }
         }

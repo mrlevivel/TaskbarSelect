@@ -66,10 +66,11 @@ namespace TaskbarSelect
             return !String.IsNullOrEmpty(key) && rules.Any(rule => String.Equals(rule.Key, key, StringComparison.OrdinalIgnoreCase));
         }
 
-        internal static List<RunningApp> Read()
+        internal static List<RunningApp> Read(Func<bool> cancelled = null)
         {
             var apps = new Dictionary<string, RunningApp>(StringComparer.OrdinalIgnoreCase);
             EnumWindows(delegate(IntPtr window, IntPtr parameter) {
+                if (cancelled != null && cancelled()) return false;
                 if (!Native.IsWindowVisible(window) || GetWindow(window, 4) != IntPtr.Zero) return true;
                 int cloaked;
                 if (DwmGetWindowAttribute(window, 14, out cloaked, sizeof(int)) == 0 && cloaked != 0) return true;

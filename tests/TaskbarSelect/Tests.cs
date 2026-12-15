@@ -36,6 +36,7 @@ namespace TaskbarSelect
                 verify("Taskbar Explorer preview release proof", ExplorerPreviewReleaseChecks);
                 verify("Taskbar native preview selection", NativePreviewChecks);
                 verify("Taskbar first click on a minimized thumbnail", MinimizedThumbnailLeftClickChecks);
+                verify("Taskbar first click on a minimized single-window app", OrdinaryTaskbarRestoreChecks);
             }
             return failures == 0 ? 0 : 1;
         }
@@ -309,7 +310,7 @@ namespace TaskbarSelect
                 Assert(pointerFlags == 1u && !TaskbarNativeSelection.IsPhysicalPointer(pointerFlags) &&
                     TaskbarNativeSelection.IsFreshGesture(pointerTime, unchecked((uint)Environment.TickCount)),
                     "Synthetic mouse fixture delivers fresh injected provenance through the actual marshaled hook structure");
-                typeof(TaskbarMover).GetMethod("MouseEvent", flags).Invoke(mover, new object[] { 0, new IntPtr(message), memory });
+                typeof(TaskbarMover).GetMethod("MouseEvent", flags).Invoke(mover, new object[] { 0, new IntPtr(message), memory, wire });
             } finally { System.Runtime.InteropServices.Marshal.FreeHGlobal(memory); }
         }
         // Enabled movement fixtures receive only explicit injected gestures.
@@ -555,9 +556,13 @@ namespace TaskbarSelect
             Assert(TaskbarMover.ReturnPlacement.Take(ref record, PlacementEntry(target), relative, source, true, out returned) && AreaPolicy.Equal(returned, original),
                 "Immediate-return record also requires and preserves the same relative-sizing mode");
             record = TaskbarMover.ReturnPlacement.Create(PlacementEntry(source), PlacementEntry(target), original, originalVisible, clipped, clipped, target, false);
-            TaskbarMover.ReturnPlacement.InvalidateManualMove(ref record, new IntPtr(43));
+            var saved = new TaskbarMover.ReturnPlacements();
+            saved.Remember(record);
+            saved.Forget(new IntPtr(43));
+            record = saved.Find(new IntPtr(42));
             Assert(record != null, "Another window's native move/resize does not invalidate the matching-window record");
-            TaskbarMover.ReturnPlacement.InvalidateManualMove(ref record, new IntPtr(42));
+            saved.Forget(new IntPtr(42));
+            record = saved.Find(new IntPtr(42));
             Assert(record == null && !TaskbarMover.ReturnPlacement.Take(ref record, PlacementEntry(target), clipped, source, false, out returned),
                 "Native move/resize start invalidates memory even if geometry is subsequently restored manually");
             var insetOuter = PlacementRect(5312, 1447, 424, 1032);
@@ -598,16 +603,17 @@ namespace TaskbarSelect
             Assert(Native.TryMonitor(origin.Device, out area), "The native cycle origin has a work area");
             const int minWidth = 420, width = 460, height = 350;
             var route = displays.Skip(1).Take(displays.Length - 2).Concat(new[] { small, origin }).ToArray();
+            IntPtr selected = IntPtr.Zero;
             foreach (bool arranged in new[] { false, true })
             using (var window = new ShelfMovementFixture { Text = "Owned relative sizing fixture", Opacity = 0,
                 MinimumSize = new Size(minWidth, 180), StartPosition = FormStartPosition.Manual,
                 Bounds = new Rectangle(area.Work.Right - width, area.Work.Top + 30, width, height) })
             using (var mover = new TaskbarMover(new TaskbarTargets(), delegate { throw new InvalidOperationException("Replay forbidden"); },
-                delegate { return window.Handle; }, false)) {
+                delegate { return selected; }, false)) {
                 FenceNativeMoverHooks(mover);
                 mover.Enabled = true; mover.ScaleWindowSizeToMonitor = true;
                 mover.MoveApi.Modifiers = delegate { return 0; };
-                mover.MoveApi.Focus = delegate(IntPtr hwnd) { return hwnd == window.Handle; };
+                mover.MoveApi.Focus = delegate(IntPtr hwnd) { return hwnd == selected; };
                 // Inject only the Windows snap-state observation. Positioning and
                 // the application's minimum width still use real native geometry.
                 if (arranged) mover.MoveApi.Capture = delegate(IntPtr hwnd) {
@@ -616,6 +622,7 @@ namespace TaskbarSelect
                     return entry;
                 };
                 window.Show(); Application.DoEvents();
+                selected = window.Handle;
                 if (arranged) {
                     Native.Rect outer;
                     var frame = ReadPlacementFrame(window.Handle, out outer);
@@ -642,6 +649,30 @@ namespace TaskbarSelect
                     if (destination == origin)
                         Assert(AreaPolicy.Equal(actual.VisibleBounds.Value, original.VisibleBounds.Value),
                             "After the small monitor clamps its width, the window returns to its exact starting rectangle");
+                }
+                if (!arranged) {
+                    using (var other = new ShelfMovementFixture { Text = "Second owned sizing fixture", Opacity = 0,
+                        MinimumSize = new Size(minWidth, 180), StartPosition = FormStartPosition.Manual,
+                        Bounds = new Rectangle(area.Work.Left + 30, area.Work.Top + 80, width + 40, height + 20) }) {
+                        other.Show(); Application.DoEvents();
+                        var home = Native.MonitorFromWindow(window.Handle, 2);
+                        var firstBounds = window.Bounds; var secondBounds = other.Bounds;
+                        foreach (var folder in new[] { window, other }) {
+                            selected = folder.Handle;
+                            Assert(mover.MoveFocusedWindow(selected, small, MonitorShortcutPolicy.DisplayNumber(small)),
+                                "Both test folders reach the smaller display in sequence");
+                        }
+                        selected = window.Handle;
+                        ActivationShowWindow(selected, 7); Application.DoEvents();
+                        Assert(window.WindowState == FormWindowState.Minimized && mover.MoveFromTaskbar(selected, home),
+                            "The first folder restores on the other screen on one request");
+                        selected = other.Handle;
+                        Assert(mover.MoveFromTaskbar(selected, home), "The second folder returns without a restore");
+                        Application.DoEvents();
+                        Assert(window.Bounds == firstBounds && other.Bounds == secondBounds,
+                            "Two folders moved in alternating order preserve independent sizes and positions");
+                        Assert(GetForegroundWindow() != other.Handle, "The second fixture never needs keyboard focus");
+                    }
                 }
                 Assert(GetForegroundWindow() != window.Handle, "The native cycle never requires activating the fixture");
             }
@@ -688,8 +719,88 @@ namespace TaskbarSelect
                 "Unsnapping between moves starts a new layout even if the window bounds match");
         }
 
+        static void RelativeMovePlanningChecks()
+        {
+            var visible = PlacementRect(1400, 500, 500, 420);
+            var frame = OuterFrame(visible, 7, 0, 7, 7);
+            var work = PlacementRect(-1024, -600, 1024, 600);
+            var requested = OuterFrame(PlacementRect(-210, -180, 200, 170), 7, 0, 7, 7);
+            var minimum = new Size(474, 237);
+            var expected = OuterFrame(PlacementRect(-460, -230, 460, 230), 7, 0, 7, 7);
+            Assert(AreaPolicy.Equal(TaskbarMover.FitMinimumBeforeMove(frame, visible, requested, work, minimum), expected),
+                "A constrained window fits both edges in one request, preserving invisible borders");
+            var centered = PlacementRect(-801, -490, 214, 177);
+            var acceptedSize = PlacementRect(-801, -490, 474, 237);
+            Assert(TaskbarMover.MatchesMoveMinimum(centered, acceptedSize, minimum) &&
+                TaskbarMover.MatchesMoveMinimum(centered, PlacementRect(-801, -490, 474, 177), new Size(474, 100)),
+                "A restored window that accepted the exact origin and enforced its minimum needs no second resize");
+            Assert(!TaskbarMover.MatchesMoveMinimum(centered, PlacementRect(-800, -490, 474, 237), minimum) &&
+                !TaskbarMover.MatchesMoveMinimum(centered, PlacementRect(-801, -490, 475, 237), minimum) &&
+                !TaskbarMover.MatchesMoveMinimum(centered, acceptedSize, Size.Empty) &&
+                !TaskbarMover.MatchesMoveMinimum(centered, acceptedSize, new Size(100, 100)),
+                "An unrelated size, different origin or unknown minimum keeps the restore correction available");
+            Assert(!TaskbarMover.ShrinkMayOverflow(frame, visible, centered, work) &&
+                !TaskbarMover.ShrinkMayOverflow(frame, visible, frame, work),
+                "A shrink with spare room and a same-size move both skip minimum-size queries");
+            var unrepresentable = frame;
+            unrepresentable.Left = Int32.MinValue;
+            Assert(!TaskbarMover.ShrinkMayOverflow(unrepresentable, visible, requested, work) &&
+                !TaskbarMover.ShrinkMayOverflow(frame, visible, unrepresentable, work),
+                "Invalid frame spans cannot produce an advisory request or wrap border offsets");
+            var narrow = PlacementRect(-10, -10, 8, 8);
+            Assert(AreaPolicy.Equal(TaskbarMover.FitMinimumBeforeMove(frame, visible, narrow, work, new Size(12, 50)), narrow),
+                "A minimum narrower than the invisible borders leaves the original request alone");
+            foreach (Size hint in new[] { Size.Empty, new Size(0, 70), new Size(-2, 200), new Size(180, 150),
+                new Size(4000, 3000), new Size(Int32.MaxValue, Int32.MaxValue) })
+                Assert(AreaPolicy.Equal(TaskbarMover.FitMinimumBeforeMove(frame, visible, requested, work, hint), requested),
+                    "An unhelpful or impossible minimum never changes the request");
+
+            var monitor = new Native.MonitorInfo { Device = "origin", Monitor = PlacementRect(-1056, -644, 1056, 644), Work = work };
+            var source = PlacementEntry(monitor);
+            source.IsNormal = false;
+            source.Placement.ShowCommand = 1;
+            source.Placement.NormalPosition = PlacementRect(-912, -600, 500, 420);
+            source.VisibleBounds = PlacementRect(-32000, -32000, 160, 27);
+            var original = TaskbarMover.RelativeRestoreSource(source, monitor);
+            Assert(original != null && original.IsNormal && AreaPolicy.Equal(original.VisibleBounds.Value, PlacementRect(-880, -556, 500, 420)) &&
+                !source.IsNormal && source.VisibleBounds.Value.Left == -32000 && source.Placement.NormalPosition.Left == -912,
+                "A minimized move uses workspace offsets and leaves the real Undo snapshot untouched");
+            var changed = monitor;
+            changed.Work.Top++;
+            Assert(TaskbarMover.RelativeRestoreSource(source, changed) == null, "A changed layout breaks the restore chain");
+            source.Placement.ShowCommand = 3;
+            Assert(TaskbarMover.RelativeRestoreSource(source, monitor) == null, "Maximized restores stay out of ordinary size tracking");
+            source.Placement.ShowCommand = 1;
+            source.FullscreenBounds = monitor.Monitor;
+            Assert(TaskbarMover.RelativeRestoreSource(source, monitor) == null, "A fullscreen restore keeps its own sizing policy");
+            source.FullscreenBounds = null;
+            source.Placement.NormalPosition = PlacementRect(Int32.MaxValue - 100, -200, 100, 50);
+            Assert(TaskbarMover.RelativeRestoreSource(source, monitor) == null, "An overflowing workspace conversion cannot create an anchor");
+
+            var before = new WindowHistory.Placement { ShowCommand = 2, NormalPosition = frame };
+            var desired = new WindowHistory.Placement { ShowCommand = 1, NormalPosition = requested };
+            var reset = new WindowHistory.Placement { ShowCommand = 1, NormalPosition = frame };
+            Assert(WindowMoveWorker.RestoreReverted(before, desired, reset) &&
+                !WindowMoveWorker.RestoreReverted(before, desired, before) &&
+                !WindowMoveWorker.RestoreReverted(before, desired, desired) &&
+                !WindowMoveWorker.RestoreReverted(before, reset, reset),
+                "Only an immediate return to the different original normal placement qualifies");
+            var resized = reset;
+            resized.NormalPosition.Right++;
+            Assert(!WindowMoveWorker.RestoreReverted(before, desired, resized), "A size chosen by the app is not a reverted placement");
+            before.Flags = 2;
+            Assert(!WindowMoveWorker.RestoreReverted(before, desired, reset), "Restore to maximized is never reissued as normal");
+            Assert(TaskbarMover.AlreadyFocused(source.Window, source.Window, true, false) &&
+                !TaskbarMover.AlreadyFocused(IntPtr.Zero, IntPtr.Zero, true, false) &&
+                !TaskbarMover.AlreadyFocused(source.Window, new IntPtr(7), true, false) &&
+                !TaskbarMover.AlreadyFocused(source.Window, source.Window, false, false) &&
+                !TaskbarMover.AlreadyFocused(source.Window, source.Window, true, true),
+                "Only the exact visible non-minimized foreground window can skip activation");
+        }
+
         static void RelativeMoveChainChecks()
         {
+            RelativeMovePlanningChecks();
             var origin = new Native.MonitorInfo { Device = @"\\.\DISPLAY4", Monitor = PlacementRect(-1920, 0, 1920, 1080),
                 Work = PlacementRect(-1920, 0, 1920, 1080) };
             var second = new Native.MonitorInfo { Device = @"\\.\DISPLAY1", Monitor = PlacementRect(2560, 0, 1920, 1080),
@@ -705,6 +816,13 @@ namespace TaskbarSelect
             var firstLeg = TaskbarMover.ReturnPlacement.CreateRelative(null, PlacementEntry(origin), PlacementEntry(second),
                 original, originalVisible, secondOuter, secondVisible, second);
             Assert(firstLeg != null && firstLeg.HasRelativeAnchor, "The first relative move retains the origin window layout");
+            Assert(AreaPolicy.Equal(firstLeg.SizingFrame(secondOuter, true), secondVisible),
+                "A later minimize reuses the visible margins verified on landing");
+            var restoredFirst = TaskbarMover.ReturnPlacement.CreateRelative(null, PlacementEntry(origin), PlacementEntry(second),
+                original, original, secondOuter, secondVisible, second, true);
+            Assert(restoredFirst != null && AreaPolicy.Equal(restoredFirst.SizingFrame(secondVisible, false), secondOuter) &&
+                AreaPolicy.Equal(restoredFirst.SizingFrame(secondOuter, true), secondOuter),
+                "A chain that started minimized uses the same outer sizing whether or not the next step is minimized");
 
             Native.Rect requested;
             var mainVisible = PlacementRect(2062, 18, 498, 1337);
@@ -713,6 +831,10 @@ namespace TaskbarSelect
                 "4→1→2 preserves proportional width, height, and right-edge placement");
             // An app can acquire different invisible frame margins after moving.
             var mainOuter = OuterFrame(mainVisible, 9, 1, 9, 9);
+            var mixedLeg = TaskbarMover.ReturnPlacement.CreateRelative(restoredFirst, PlacementEntry(second), PlacementEntry(main),
+                secondOuter, secondVisible, mainOuter, mainVisible, main);
+            Assert(mixedLeg != null && AreaPolicy.Equal(mixedLeg.SizingFrame(mainVisible, false), mainOuter),
+                "The original coordinate basis survives later moves through different frame sizes");
             var secondLeg = TaskbarMover.ReturnPlacement.CreateRelative(firstLeg, PlacementEntry(second), PlacementEntry(main),
                 secondOuter, secondVisible, mainOuter, mainVisible, main);
             Assert(secondLeg != null && secondLeg.HasRelativeAnchor, "A verified change of frame margins keeps the origin layout");
@@ -781,10 +903,43 @@ namespace TaskbarSelect
             var changedOrigin = origin; changedOrigin.Work.Bottom--;
             Assert(!TaskbarMover.ReturnPlacement.TryMapRelative(smallLeg, PlacementEntry(small), smallActual, smallActualVisible,
                 second, changedOrigin, out requested), "A changed origin work area breaks the sequence even when heading elsewhere");
-            TaskbarMover.ReturnPlacement.InvalidateManualMove(ref smallLeg, new IntPtr(43));
-            Assert(smallLeg != null, "A manual move on another window preserves the active relative sequence");
-            TaskbarMover.ReturnPlacement.InvalidateManualMove(ref smallLeg, PlacementEntry(small).Window);
-            Assert(smallLeg == null, "A manual move on the same window clears the anchor even if its geometry returns to the recorded bounds");
+            // Two folders can share a process, a monitor and identical fitted
+            // bounds. Returning A after moving B must restore A's own size.
+            var saved = new TaskbarMover.ReturnPlacements();
+            var a = PlacementEntry(small);
+            var b = PlacementEntry(small); b.Window = new IntPtr(43);
+            var other = PlacementEntry(origin); other.Window = b.Window;
+            var otherBounds = PlacementRect(-1500, 70, 620, 810);
+            var otherLeg = TaskbarMover.ReturnPlacement.CreateRelative(null, other, b, otherBounds, otherBounds,
+                smallActual, smallActualVisible, small, true);
+            saved.Remember(smallLeg);
+            saved.Remember(otherLeg);
+            Assert(TaskbarMover.ReturnPlacement.TryMapRelative(saved.Find(a.Window), a, smallActual, smallActualVisible,
+                origin, origin, out requested) && AreaPolicy.Equal(requested, original),
+                "A minimum-size window still returns to its original bounds after another folder moves");
+            Assert(TaskbarMover.ReturnPlacement.TryMapRelative(saved.Find(b.Window), b, smallActual, smallActualVisible,
+                origin, origin, out requested) && AreaPolicy.Equal(requested, otherBounds),
+                "A second folder in the same process keeps an independent minimized origin");
+            saved.Forget(b.Window);
+            Assert(saved.Find(a.Window) == smallLeg && saved.Find(b.Window) == null,
+                "A manual resize discards only that window's relative sequence");
+            saved.Remember(firstLeg);
+            Assert(saved.Find(a.Window) == firstLeg, "A replacement move supersedes the old size for this same handle");
+            saved.Forget(a.Window);
+            Assert(saved.Find(a.Window) == null, "A manual move clears every old fit even if its geometry is restored manually");
+            saved.Remember(smallLeg);
+            for (int n = 0; n < 9; n++) saved.Remember(otherLeg);
+            Assert(saved.Find(a.Window) == smallLeg, "The tenth recent relative move remains available");
+            saved.Remember(otherLeg);
+            Assert(saved.Find(a.Window) == null && saved.Find(b.Window) == otherLeg,
+                "Earlier origins expire even when subsequent moves all use the same folder");
+            var keepSize = TaskbarMover.ReturnPlacement.Create(PlacementEntry(origin), a,
+                original, originalVisible, smallActual, smallActual, small, false);
+            saved.Remember(keepSize);
+            Assert(keepSize != null && saved.Find(a.Window) == keepSize && saved.Find(b.Window) == null,
+                "Keep-size mode retains only the immediate return");
+            saved.Clear();
+            Assert(saved.Find(a.Window) == null, "Clearing the remembered placements removes the latest origin");
 
             var tallerVisible = PlacementRect(184, 1510, 730, 729);
             var tallerOuter = OuterFrame(tallerVisible, 7, 0, 7, 7);
@@ -960,7 +1115,6 @@ namespace TaskbarSelect
                 visible = ReadPlacementFrame(window.Handle, out outer);
                 Assert(AreaPolicy.Equal(visible, desiredVisible), "Owned return fixture fills the source visible work height");
                 uint dpi = PlacementDpi(window.Handle);
-                var recordField = typeof(TaskbarMover).GetField("lastMove", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic);
                 Native.Rect clipped = new Native.Rect();
                 for (int iteration = 0; iteration < 6; iteration++) {
                     Assert(mover.MoveToMonitor(window.Handle, iteration % 2 == 0 ? targetHandle : sourceHandle), "Owned immediate-return move succeeds");
@@ -971,7 +1125,7 @@ namespace TaskbarSelect
                     }
                     Native.Rect actual; Native.GetWindowRect(window.Handle, out actual);
                     if (iteration == 0) clipped = actual;
-                    Assert(AreaPolicy.Equal(actual, iteration % 2 == 0 ? clipped : outer) && recordField.GetValue(mover) != null,
+                    Assert(AreaPolicy.Equal(actual, iteration % 2 == 0 ? clipped : outer) && mover.ReturnFor(window.Handle) != null,
                         "Verified clipped native return alternates exact outer rectangles without drift");
                 }
                 Assert(mover.MoveToMonitor(window.Handle, targetHandle), "Owned resize-invalidation fixture moves out"); Application.DoEvents();
@@ -981,12 +1135,12 @@ namespace TaskbarSelect
                 Assert(mover.MoveToMonitor(window.Handle, sourceHandle), "Manual resize uses ordinary mapping on return"); Application.DoEvents();
                 Native.Rect afterResize; Native.GetWindowRect(window.Handle, out afterResize);
                 Assert(AreaPolicy.Equal(afterResize, expected) && !AreaPolicy.Equal(afterResize, outer), "Manual resize invalidates old unclipped return bounds");
-                Assert(recordField.GetValue(mover) != null, "A verified replacement move owns the sole record");
+                Assert(mover.ReturnFor(window.Handle) != null, "A verified replacement move owns the sole record");
                 mover.ScaleWindowSizeToMonitor = true; mover.ScaleWindowSizeToMonitor = false;
-                Assert(recordField.GetValue(mover) == null, "Switching sizing mode away and back clears the record immediately");
-                Assert(mover.MoveToMonitor(window.Handle, targetHandle) && recordField.GetValue(mover) != null,
+                Assert(mover.ReturnFor(window.Handle) == null, "Switching sizing mode away and back clears the record immediately");
+                Assert(mover.MoveToMonitor(window.Handle, targetHandle) && mover.ReturnFor(window.Handle) != null,
                     "Owned Undo-invalidation fixture records a fresh move");
-                Assert(mover.Undo() && recordField.GetValue(mover) == null, "Undo clears immediate-return memory"); Application.DoEvents();
+                Assert(mover.Undo() && mover.ReturnFor(window.Handle) == null, "Undo clears immediate-return memory"); Application.DoEvents();
 
                 // Exercise arranged Undo geometry with an owned snapshot whose floating
                 // restore rectangle intentionally differs. Native drag/snap capture is a
@@ -1052,26 +1206,11 @@ namespace TaskbarSelect
             displays.RemoveAt(1); bars.RemoveAt(1);
             Assert(!SettingsForm.SecondaryTaskbarsMissing(displays, bars), "One display does not show a secondary-taskbar warning");
 
-            using (var host = new Panel { Size = new System.Drawing.Size(470, 40), Font = new System.Drawing.Font("Segoe UI", 10) })
-            using (var toggle = new ToggleSwitch("Start with Windows"))
-            using (var info = new Button { Size = new System.Drawing.Size(24, 24), Margin = new Padding(2, 8, 0, 0) }) {
-                var row = SettingsForm.ToggleRow(toggle, info);
-                host.Controls.Add(row); host.CreateControl(); host.PerformLayout(); row.PerformLayout();
-                int shortWidth = toggle.Width;
-                toggle.Text = "Start with Windows (blocked by Windows)"; row.PerformLayout();
-                var bounds = toggle.TextBounds;
-                var measured = TextRenderer.MeasureText(toggle.Text, toggle.Font,
-                    new System.Drawing.Size(bounds.Width, Int32.MaxValue), TextFormatFlags.NoPadding | TextFormatFlags.WordBreak);
-                Assert(toggle.Width > shortWidth && measured.Height <= bounds.Height && measured.Width <= bounds.Width,
-                    "Blocked startup label fits on one line in its painted text area");
-                Assert(info.Left >= toggle.Right && info.Right <= row.ClientSize.Width,
-                    "Growing startup label keeps its inline info marker beside it");
-                toggle.Text = "Startup status unavailable"; row.PerformLayout();
-                Assert(info.Left >= toggle.Right && toggle.Width < row.ClientSize.Width,
-                    "Unavailable startup label is resized without overlapping the marker");
-                toggle.Text = "Start with Windows"; row.PerformLayout();
-                Assert(toggle.Width == shortWidth, "Startup label shrinks when Windows-blocked state clears");
-            }
+            Assert(Ui.Pixels(1, 96) == 1 && Ui.Pixels(1, 72) == 1 && Ui.Pixels(7, 96) == 7,
+                "Layout preserves one-pixel strokes and base DPI measurements");
+            Assert(Ui.Pixels(6, 120) == 8 && Ui.Pixels(7, 144) == 11 && Ui.Pixels(7, 192) == 14,
+                "Layout rounds half-pixels up at 125 and 150 percent and doubles at 200 percent");
+            PreferencesPageTests.StartupLabels(Assert);
             using (var host = new Panel { Size = new System.Drawing.Size(660, 82), Font = new System.Drawing.Font("Segoe UI", 10) }) {
                 var setup = new FlowLayoutPanel { Dock = DockStyle.Top, Height = 40, WrapContents = false };
                 setup.Controls.Add(new Label { Text = "No secondary taskbars detected", AutoSize = true, Margin = new Padding(0, 10, 8, 0) });
@@ -2108,29 +2247,7 @@ namespace TaskbarSelect
         }
         static void AppActionsLayoutChecks()
         {
-            foreach (int dpi in new[] { 96, 144, 192 }) {
-                float scale = dpi / 96f;
-                using (var baseFont = new Font("Segoe UI", 10))
-                using (var font = new Font("Segoe UI", 10 * scale))
-                using (var host = new Panel { Size = new Size(640, 44), Font = baseFont }) {
-                    var actions = new FlowLayoutPanel { Dock = DockStyle.Fill, FlowDirection = FlowDirection.RightToLeft,
-                        WrapContents = false, Padding = new Padding(0, 8, 0, 0) };
-                    var add = Ui.Button("Add app", "plus", delegate { });
-                    var remove = Ui.Button("Remove exclusion", null, delegate { });
-                    actions.Controls.Add(add); actions.Controls.Add(remove); host.Controls.Add(actions);
-                    host.Scale(new SizeF(scale, scale));
-                    host.Font = font;
-                    host.CreateControl(); host.PerformLayout(); actions.PerformLayout();
-                    Assert(remove.Left >= 0 && remove.Right <= add.Left && add.Right <= actions.ClientSize.Width &&
-                        remove.Bottom <= actions.ClientSize.Height && add.Bottom <= actions.ClientSize.Height,
-                        "App actions fit without overlap at minimum width and " + dpi + " DPI: row=" +
-                        actions.ClientSize + ", add=" + add.Bounds + ", remove=" + remove.Bounds);
-                    Size text = TextRenderer.MeasureText(remove.Text, remove.Font);
-                    Assert(text.Width <= remove.ClientSize.Width - remove.Padding.Horizontal &&
-                        text.Height <= remove.ClientSize.Height - remove.Padding.Vertical,
-                        "Remove exclusion label fits its button at " + dpi + " DPI");
-                }
-            }
+            AppExclusionTests.Layout(Assert);
         }
         static void UiPolishChecks()
         {
@@ -2152,27 +2269,6 @@ namespace TaskbarSelect
                     Assert((height + textHeight) / 2 < DisplayMap.StatusBarBounds(new Size(80, height), 96).Top,
                         "Tile label and bottom status mark remain separate at " + height + " pixels");
                 }
-            }
-            using (var list = new ListView { View = View.Details, FullRowSelect = true, MultiSelect = false }) {
-                SettingsForm.ThemeListHeader(list);
-                list.Columns.Add("Application", 200);
-                list.Items.Add(new ListViewItem("Example") { Tag = "example" });
-                list.CreateControl();
-                list.Items[0].Selected = true;
-                Assert(list.OwnerDraw && list.SelectedItems.Count == 1 && (string)list.SelectedItems[0].Tag == "example",
-                    "The themed Apps header leaves native list selection and item data intact");
-                list.Columns.Add("Behavior", 150);
-                list.Width = 720;
-                SettingsForm.FitLastListColumn(list);
-                Assert(list.Columns[0].Width + list.Columns[1].Width == list.ClientSize.Width,
-                    "The final Apps column fills the unused native header area");
-                list.Width = 520;
-                Assert(list.Columns[0].Width + list.Columns[1].Width == list.ClientSize.Width &&
-                    list.SelectedItems.Count == 1,
-                    "The Apps header follows window resizing without changing selection");
-                list.Columns[0].Width = 240;
-                Assert(list.Columns[0].Width + list.Columns[1].Width == list.ClientSize.Width,
-                    "Resizing the first Apps column keeps the remaining header filled");
             }
             foreach (int width in new[] { 620, 720, 1060 }) {
                 using (var host = new Panel { Size = new Size(width, 100), Font = new Font("Segoe UI", 10) }) {
@@ -2411,7 +2507,7 @@ namespace TaskbarSelect
         static extern bool ActivationShowWindow(IntPtr window, int command);
 
         // Standalone policy checks: only owned nonactivating HWNDs, injected foreground,
-        // no installed input hooks, no message pump, and no valid movement destination.
+        // no installed input hooks, no message pump, and no native movement requests.
         static void TaskbarActivationChecks()
         {
             int start = count;
@@ -2556,7 +2652,7 @@ namespace TaskbarSelect
                     candidate = nativeClick(); reportedForeground = window.Handle;
                     queue(candidate, window.Handle); mover.ProcessClick();
                     Assert(mover.LastStatus == "Activation changed; kept normal Windows behavior" && window.WindowState == FormWindowState.Minimized,
-                        "A foreground event for a still-minimized inactive app cannot bypass the restore wait");
+                        "A synthetic foreground event without physical single-window evidence cannot arm a restore wait");
                     candidate = nativeClick();
                     Assert(!TaskbarMover.NativeMinimizeMatches(candidate, target),
                         "Same-process unrelated prior window does not prove a foreground minimize");
@@ -2586,6 +2682,93 @@ namespace TaskbarSelect
                     ActivationShowWindow(window.Handle, 4); // SW_SHOWNOACTIVATE
                     Assert(window.WindowState == FormWindowState.Normal && !TaskbarMover.NativeMinimizeMatches(candidate, target),
                         "Restored normal window no longer takes the native minimize workaround");
+
+                    IntPtr restoreDestination = IntPtr.Zero;
+                    Native.Rect destinationBounds = new Native.Rect();
+                    Native.EnumDisplayMonitors(IntPtr.Zero, IntPtr.Zero, delegate(IntPtr monitor, IntPtr dc, ref Native.Rect monitorBounds, IntPtr data) {
+                        if (monitor == source) return true;
+                        restoreDestination = monitor; destinationBounds = monitorBounds;
+                        return false;
+                    }, IntPtr.Zero);
+                    if (restoreDestination == IntPtr.Zero) {
+                        Console.WriteLine("SKIP: cross-monitor ordinary restore fixture requires two displays.");
+                        return;
+                    }
+                    unrelated.Bounds = new Rectangle(destinationBounds.Left + 30, destinationBounds.Top + 30, 300, 200);
+                    target.Taskbar = unrelated.Handle;
+                    Native.Rect taskbarBounds;
+                    Assert(Native.GetWindowRect(target.Taskbar, out taskbarBounds), "The owned taskbar stand-in has stable bounds");
+                    target.TaskbarBounds = target.Button.ButtonBounds = taskbarBounds;
+                    target.Windows = new[] { new TaskbarTargets.WindowIdentity { Window = window.Handle, Process = process } };
+                    int modifiers = 0, positionRequests = 0;
+                    mover.MoveApi.Modifiers = delegate { return modifiers; };
+                    mover.MoveApi.Position = delegate(IntPtr handle, IntPtr after, int x, int y, int width, int height, uint flagsValue) {
+                        Assert(handle == window.Handle && (flagsValue & 0x10) != 0 &&
+                            TaskbarMover.Contains(destinationBounds, new TaskbarMover.Point { X = x + width / 2, Y = y + height / 2 }),
+                            "Restore dispatch targets the exact HWND on the physical destination without activating it");
+                        positionRequests++;
+                        return false;
+                    };
+                    Func<TaskbarMover.Click> latchRestore = delegate {
+                        ActivationShowWindow(window.Handle, 7); // SW_SHOWMINNOACTIVE
+                        reportedForeground = window.Handle;
+                        var pending = nativeClick();
+                        uint tick = unchecked((uint)Environment.TickCount);
+                        pending.NativeDownTime = unchecked(tick - 25);
+                        pending.NativeGesture = true;
+                        pending.TargetMonitor = restoreDestination;
+                        pending.Position = new TaskbarMover.Point { X = taskbarBounds.Left + 10, Y = taskbarBounds.Top + 10 };
+                        pending.OrdinaryRelease = new TaskbarMover.OrdinaryRestoreRelease { Position = pending.Position, Time = unchecked(tick - 10) };
+                        target.Captured = DateTime.UtcNow;
+                        queue(pending, window.Handle);
+                        typeof(TaskbarMover).GetField("activatedNativeTime", flags).SetValue(mover, tick);
+                        mover.ProcessClick();
+                        Assert(clickField.GetValue(mover) == pending && pending.OrdinaryRestore != null &&
+                            window.WindowState == FormWindowState.Minimized && !mover.CanUndo,
+                            "The exact verified first click waits for Explorer to finish restoring its window");
+                        return pending;
+                    };
+                    latchRestore();
+                    ActivationShowWindow(window.Handle, 4); // SW_SHOWNOACTIVATE
+                    mover.ProcessClick();
+                    Assert(clickField.GetValue(mover) == null && positionRequests == 1 &&
+                        window.WindowState == FormWindowState.Normal && !mover.CanUndo,
+                        "Once Explorer restores the same window, the first click attempts one move to the verified destination");
+                    mover.LastStatus = "Restore click was consumed";
+                    mover.ProcessClick();
+                    Assert(mover.LastStatus == "Restore click was consumed" && positionRequests == 1,
+                        "Repeated polling cannot dispatch the original restore twice");
+
+                    candidate = latchRestore();
+                    candidate.TargetMonitor = source;
+                    ActivationShowWindow(window.Handle, 4); // SW_SHOWNOACTIVATE
+                    mover.ProcessClick();
+                    Assert(clickField.GetValue(mover) == null && positionRequests == 1 && mover.LastStatus == "Activation changed; kept normal Windows behavior",
+                        "A pending restore cannot dispatch if the original press and release no longer resolve to the recorded display");
+
+                    candidate = latchRestore();
+                    candidate.ReleasedAt = DateTime.UtcNow.AddSeconds(-2);
+                    candidate.Time = candidate.ReleasedAt.AddMilliseconds(-100);
+                    mover.ProcessClick();
+                    Assert(clickField.GetValue(mover) == null && mover.LastStatus == "Timed out waiting for the app to restore" &&
+                        window.WindowState == FormWindowState.Minimized, "Restore waiting expires without changing the app's minimized state");
+
+                    latchRestore();
+                    reportedForeground = unrelated.Handle;
+                    mover.ProcessClick();
+                    Assert(clickField.GetValue(mover) == null && mover.LastStatus == "Activation changed; kept normal Windows behavior",
+                        "A same-process sibling taking foreground cancels the waiting click");
+                    ActivationShowWindow(window.Handle, 4); // SW_SHOWNOACTIVATE
+                    reportedForeground = window.Handle;
+                    mover.ProcessClick();
+                    Assert(mover.LastStatus == "Activation changed; kept normal Windows behavior",
+                        "Restoring the window and regaining foreground cannot revive a cancelled first click");
+
+                    latchRestore();
+                    modifiers = 1;
+                    mover.ProcessClick();
+                    Assert(clickField.GetValue(mover) == null && window.WindowState == FormWindowState.Minimized,
+                        "A modifier pressed during restore waiting cancels the original click without changing the window");
                     Assert(replays == 0 && !mover.CanUndo && Native.MonitorFromWindow(window.Handle, 2) == source,
                         "Activation checks never replay input, move a window, or create undo history");
                 }
@@ -3061,6 +3244,63 @@ namespace TaskbarSelect
                 click.Observe(4, true, window, true, source) == NativeThumbnailLeftSelection.Decision.Wait &&
                 click.Observe(25, true, window, false, source) == NativeThumbnailLeftSelection.Decision.Move,
                 "The first-click restore survives wraparound of the native input clock");
+        }
+
+        static void OrdinaryTaskbarRestoreChecks()
+        {
+            var now = new DateTime(2026, 12, 1, 0, 0, 0, DateTimeKind.Utc);
+            var window = new IntPtr(10);
+            var sibling = new IntPtr(11);
+            var identity = new TaskbarTargets.WindowIdentity { Window = window, Process = 20 };
+            var target = new TaskbarTargets.Target {
+                Window = window, Process = identity.Process, Taskbar = new IntPtr(30), Captured = now.AddMilliseconds(-100),
+                Button = new TaskbarMover.Click { AppId = "Owned fixture", ButtonBounds = new Native.Rect { Right = 40, Bottom = 40 } },
+                Windows = new[] { identity }
+            };
+            var click = new TaskbarMover.Click {
+                Time = now.AddMilliseconds(-200), ReleasedAt = now.AddMilliseconds(-150), NativeGesture = true, NativeDownTime = 100,
+                Taskbar = target.Taskbar, TargetMonitor = new IntPtr(2), PriorWindow = sibling, AppId = target.Button.AppId,
+                Verification = new TaskbarTargets.Probe { Complete = true, Result = target }
+            };
+            Assert(!TaskbarMover.OrdinaryRestoreSelection.Fresh(click, 200, 220, now),
+                "A deferred replay without the original physical up cannot gain ordinary restore authority");
+            click.OrdinaryRelease = new TaskbarMover.OrdinaryRestoreRelease { Time = 160, Position = new TaskbarMover.Point { X = 40 } };
+            Assert(!TaskbarMover.OrdinaryRestoreSelection.MatchesButton(click, target, window, now),
+                "Physical release outside the originally verified button cannot arm its restore wait");
+            click.OrdinaryRelease = new TaskbarMover.OrdinaryRestoreRelease { Time = 160, Position = new TaskbarMover.Point { X = 39 } };
+            Assert(!TaskbarMover.OrdinaryRestoreSelection.Fresh(click, 159, 220, now) &&
+                TaskbarMover.OrdinaryRestoreSelection.Fresh(click, 160, 220, now),
+                "Activation before physical release is rejected and the same coarse clock tick is accepted");
+            Assert(TaskbarMover.OrdinaryRestoreSelection.MatchesButton(click, target, window, now),
+                "An exact freshly verified ordinary single-window button can retain the first click while Explorer restores it");
+            Assert(!TaskbarMover.OrdinaryRestoreSelection.MatchesButton(click, target, sibling, now),
+                "A foreground sibling cannot stand in for the exact window from a verified button");
+            identity.Window = sibling;
+            Assert(!TaskbarMover.OrdinaryRestoreSelection.MatchesButton(click, target, window, now),
+                "The window and PID in the resolved list must match the selected button's exact target");
+            identity.Window = window;
+            target.NeedsNativeSelection = true;
+            Assert(!TaskbarMover.OrdinaryRestoreSelection.MatchesButton(click, target, window, now),
+                "Protected taskbar targets retain their own native selection proof");
+            target.NeedsNativeSelection = false;
+            target.Button.Grouped = true;
+            Assert(!TaskbarMover.OrdinaryRestoreSelection.MatchesButton(click, target, window, now),
+                "Grouped buttons retain their own thumbnail selection proof");
+            target.Button.Grouped = false;
+            click.PriorWindow = window;
+            Assert(!TaskbarMover.OrdinaryRestoreSelection.MatchesButton(click, target, window, now),
+                "A click on the prior foreground window retains the native minimize route");
+            Assert(TaskbarMover.OrdinaryRestoreSelection.Fresh(click, 200, 1100, now) &&
+                !TaskbarMover.OrdinaryRestoreSelection.Fresh(click, 200, 1101, now) &&
+                !TaskbarMover.OrdinaryRestoreSelection.Fresh(click, 200, 1100, now.AddSeconds(1)),
+                "The restore wait cannot renew the original click or continue beyond its release window");
+
+            var restore = new TaskbarMover.OrdinaryRestoreSelection(target, new IntPtr(1), 2000, 200);
+            restore.ObserveForeground(sibling, 199);
+            Assert(restore.ForegroundIsCurrent(window), "A queued foreground event from before activation does not cancel the waiting click");
+            restore.ObserveForeground(sibling, 201);
+            restore.ObserveForeground(window, 202);
+            Assert(!restore.ForegroundIsCurrent(window), "A newer foreground change cancels the wait even if the exact app regains focus between polls");
         }
 
         static void NativePreviewChecks()
@@ -3708,6 +3948,9 @@ namespace TaskbarSelect
         internal static int Run()
         {
             try {
+                QuickSetupTests.Run(Assert);
+                KeyboardShortcutsTests.Run(Assert);
+                DisplayTaskbarStatusTests.Run();
                 Assert(RunWakePolicies() == 0, "Package aggregate includes wake and work-area policies");
                 Assert(OwnedSnapPrototypeTests.Run() == 0, "Package aggregate includes owned snap routing and geometry policies");
                 Assert(AdministratorSnapProtocolTests.Run() == 0 && AdministratorSnapInputTests.Run() == 0,

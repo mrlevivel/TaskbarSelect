@@ -139,8 +139,11 @@ namespace TaskbarSelect
                     check(fields.Any(f => f.AccessibleName == "Ghost Bar activation height" && f.Minimum == 1 && f.Maximum == 96 && f.Value == 48), "Real height control allows one pixel and preserves explicit custom height without changing released controls");
                     check(Controls(form).OfType<ToggleSwitch>().Any(t => t.Text == "Allow moving fullscreen apps" && !t.Checked), "Fullscreen control defaults off");
                     check(Controls(form).OfType<Button>().Count(b => (b.AccessibleName ?? "").StartsWith("Change move to Display")) == 4, "Four configurable shortcut controls retained");
-                    check(Controls(form).OfType<Label>().Any(l => l.Text.Contains("including this settings window")) &&
-                        !Controls(form).OfType<Label>().Any(l => l.Text.Contains("own settings window stays put")), "UI describes own settings shortcut support");
+                    var moveHelp = Controls(form).OfType<Label>().Single(l => l.AccessibleName == "Move to display information");
+                    check((moveHelp.AccessibleDescription ?? "").Contains("including this settings window") &&
+                        !Controls(form).Any(c => c.Text.Contains("own settings window stays put") ||
+                            (c.AccessibleDescription ?? "").Contains("own settings window stays put")),
+                        "Move to display help describes support for the Settings window");
                     check(Controls(form).OfType<ToggleSwitch>().Any(t => AppProfile.IsTest ? t.Text == "Startup disabled in local test" && !t.Enabled : t.Text.StartsWith("Start with Windows")), "Startup control matches selected profile");
                     check((File.Exists(Program.ConfigPath) ? File.ReadAllText(Program.ConfigPath) : null) == before, "Control construction writes no profile data");
                 }

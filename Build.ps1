@@ -69,6 +69,46 @@ $newSources += @('tests\TaskbarSelect\OwnedSnapRoutingTests.cs', 'src\TaskbarSel
 $newSources += @('src\TaskbarSelect\AdministratorSnapProtocol.cs', 'tests\TaskbarSelect\AdministratorSnapProtocolTests.cs', 'src\TaskbarSelect\AdministratorSnapInput.cs', 'tests\TaskbarSelect\AdministratorSnapInputTests.cs') | ForEach-Object { Join-Path $PSScriptRoot $_ }
 $newSources += Join-Path $PSScriptRoot 'src\TaskbarSelect\ShelfLocationOutline.cs'
 $newSources += Join-Path $PSScriptRoot 'src\TaskbarSelect\NativeThumbnailPeek.cs'
+$newSources += @(
+    'src\TaskbarSelect\MovementTransaction.cs',
+    'src\TaskbarSelect\WindowPlacement.cs',
+    'src\TaskbarSelect\DirectTaskbarClicks.cs',
+    'src\TaskbarSelect\MonitorMoves.cs',
+    'src\TaskbarSelect\WindowShelfCatalog.cs',
+    'src\TaskbarSelect\ShelfControls.cs',
+    'src\TaskbarSelect\SettingsControls.cs',
+    'src\TaskbarSelect\DisplayMap.cs',
+    'src\TaskbarSelect\TaskbarMouseGestures.cs',
+    'src\TaskbarSelect\DisplayTaskbarStatus.cs',
+    'src\TaskbarSelect\DisplayPage.cs',
+    'src\TaskbarSelect\ShortcutPage.cs',
+    'src\TaskbarSelect\ShortcutControls.cs',
+    'src\TaskbarSelect\AppearancePage.cs',
+    'src\TaskbarSelect\PreferencesPage.cs',
+    'src\TaskbarSelect\AppExclusions.cs',
+    'src\TaskbarSelect\AppsPage.cs',
+    'src\TaskbarSelect\AppSwitch.cs',
+    'tests\TaskbarSelect\AppExclusionTests.cs',
+    'tests\TaskbarSelect\PreferencesPageTests.cs',
+    'src\TaskbarSelect\SensitivityRow.cs',
+    'src\TaskbarSelect\GhostBarSettingsPreview.cs',
+    'src\TaskbarSelect\AccentColors.cs',
+    'src\TaskbarSelect\AccentPicker.cs',
+    'src\TaskbarSelect\CustomAccentEditor.cs',
+    'tests\TaskbarSelect\CustomAccentTests.cs',
+    'src\TaskbarSelect\AppearancePreview.cs',
+    'src\TaskbarSelect\FocusLight.cs',
+    'tests\TaskbarSelect\FocusLightTests.cs',
+    'src\TaskbarSelect\QuickSetup.cs',
+    'src\TaskbarSelect\RelativeMoveSizing.cs',
+    'src\TaskbarSelect\SetupWizard.cs',
+    'src\TaskbarSelect\SetupMap.cs',
+    'src\TaskbarSelect\SetupScene.cs',
+    'tests\TaskbarSelect\DisplayTaskbarStatusTests.cs',
+    'tests\TaskbarSelect\KeyboardShortcutsTests.cs',
+    'tests\TaskbarSelect\ShortcutOverviewTests.cs',
+    'tests\TaskbarSelect\QuickSetupTests.cs'
+) | ForEach-Object { Join-Path $PSScriptRoot $_ }
 $readerSource = Join-Path $PSScriptRoot 'src\NativeThumbnailTrial'
 $readerManaged = @('PreviewTester.cs', 'NativeTaskbar.cs', 'ShellCards.cs', 'WindowCatalog.cs', 'FocusTarget.cs') | ForEach-Object { Join-Path $readerSource $_ }
 $common = @('/nologo', '/target:winexe', '/platform:x64', '/optimize+', '/warnaserror+',

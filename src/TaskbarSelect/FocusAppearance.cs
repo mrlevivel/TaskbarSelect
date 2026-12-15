@@ -6,7 +6,8 @@ namespace TaskbarSelect
 {
     internal enum FocusIndicatorMode { Off = 0, MutedFrame = 1, InsetEdge = 2 }
     internal enum FocusFrameFinish { MutedEdge = 0, AccentOutline = 1 }
-    internal enum FocusLightingMode { None = 0, SubtleGlow = 1, Illuminated = 2, EnergyFlow = 3 }
+    // Values are persisted and sent to the optional administrator helper.
+    internal enum FocusLightingMode { None = 0, SubtleGlow = 1, Illuminated = 2, EnergyFlow = 3, Settle = 5, Corners = 6 }
 
     internal static class FocusAppearance
     {
@@ -14,12 +15,28 @@ namespace TaskbarSelect
         {
             internal readonly string Name;
             internal readonly Color LightAccent, DarkAccent, LightFrame, DarkFrame;
+            internal readonly Color LightHover, DarkHover, LightControl, DarkControl;
             internal readonly int Family, FamilyOrder;
             internal Palette(string name, int lightAccent, int darkAccent, int lightFrame, int darkFrame, int family, int familyOrder)
             {
                 Name = name; LightAccent = Rgb(lightAccent); DarkAccent = Rgb(darkAccent);
                 LightFrame = Rgb(lightFrame); DarkFrame = Rgb(darkFrame);
                 Family = family; FamilyOrder = familyOrder;
+                LightControl = LightAccent; DarkControl = DarkAccent;
+                LightHover = AccentColors.Hover(LightAccent, false);
+                DarkHover = AccentColors.Hover(DarkAccent, true);
+            }
+            internal Palette(int rgb)
+            {
+                Name = AccentColors.Hex(rgb);
+                Family = -1;
+                Color raw = Rgb(rgb);
+                LightAccent = AccentColors.Custom(raw, false); DarkAccent = AccentColors.Custom(raw, true);
+                LightControl = AccentColors.Controls(raw, false); DarkControl = AccentColors.Controls(raw, true);
+                LightFrame = AccentColors.Mix(Neutral(false), LightAccent, .72);
+                DarkFrame = AccentColors.Mix(Neutral(true), DarkAccent, .72);
+                LightHover = AccentColors.Hover(LightAccent, false);
+                DarkHover = AccentColors.Hover(DarkAccent, true);
             }
         }
 
@@ -45,10 +62,17 @@ namespace TaskbarSelect
             new Palette("Lime", 0x6A8516, 0xBBD943, 0x959D76, 0xADB98B, 2, 2)
         };
 
+        // Keep only the current custom palette on each rendering thread.
+        [ThreadStatic] static Palette custom;
         static Color Rgb(int value) { return Color.FromArgb((value >> 16) & 255, (value >> 8) & 255, value & 255); }
         static Palette Find(string value)
         {
             string name = value == null ? "" : value.Trim();
+            if (name.Length == 7 && name[0] == '#') {
+                if (custom != null && name == custom.Name) return custom;
+                int rgb;
+                if (AccentColors.TryRgb(name, out rgb)) return custom = new Palette(rgb);
+            }
             // Teal is the visible name. Original remains the stable storage ID
             // used by released profiles, history and palette metadata.
             if (String.Equals(name, "Teal", StringComparison.OrdinalIgnoreCase)) name = "Original";
@@ -59,7 +83,7 @@ namespace TaskbarSelect
         internal static string AccentStorageName(string value) { return Find(value).Name; }
         internal static string NormalizeAccent(string value) { return AccentStorageName(value); }
         internal static string AccentLabel(string value)
-        { string stored = AccentStorageName(value); return stored == "Original" ? "Teal" : stored; }
+        { string stored = AccentStorageName(value); return stored == "Original" ? "Teal" : stored[0] == '#' ? "Custom " + stored : stored; }
         internal static string[] AccentLabels
         {
             get {
@@ -69,7 +93,8 @@ namespace TaskbarSelect
             }
         }
         internal static string[] AccentFamilyLabels { get { return (string[])families.Clone(); } }
-        internal static string AccentFamily(string preset) { return families[Find(preset).Family]; }
+        internal static string AccentFamily(string preset)
+        { int family = Find(preset).Family; return family < 0 ? "Custom" : families[family]; }
         internal static string[] AccentFamilyPresets(string family)
         {
             int familyIndex = Array.IndexOf(families, family);
@@ -101,8 +126,24 @@ namespace TaskbarSelect
             }
         }
         internal static string[] Labels { get { return new[] { "Off", "Muted frame", "Inset edge" }; } }
-        internal static string[] LightingLabels { get { return new[] { "None", "Soft glow", "Illuminated", "Energy flow" }; } }
-        internal static int NormalizeLighting(int value) { return value >= 0 && value <= 3 ? value : -1; }
+        internal static string[] LightingLabels { get { return new[] { "None", "Soft glow", "Illuminated", "Energy flow", "Settle", "Corners" }; } }
+        // Positions in the picker and persisted values intentionally differ.
+        // Private tests 8 and 9 used ID 4 for Glide. Keep 5 and 6 stable.
+        static readonly FocusLightingMode[] lights = { FocusLightingMode.None, FocusLightingMode.SubtleGlow,
+            FocusLightingMode.Illuminated, FocusLightingMode.EnergyFlow, FocusLightingMode.Settle, FocusLightingMode.Corners };
+        internal static FocusLightingMode LightingAt(int index)
+        { return index >= 0 && index < lights.Length ? lights[index] : FocusLightingMode.None; }
+        internal static int LightingIndex(FocusLightingMode mode)
+        { return Math.Max(0, Array.IndexOf(lights, mode)); }
+        internal static int NormalizeLighting(int value)
+        {
+            if (value == 4) return (int)FocusLightingMode.Settle;
+            return value >= 0 && value <= (int)FocusLightingMode.Corners ? value : -1;
+        }
+        internal static bool UsesLightingRenderer(FocusLightingMode light)
+        { return light >= FocusLightingMode.Illuminated && light <= FocusLightingMode.Corners; }
+        internal static bool Travels(FocusLightingMode light)
+        { return light == FocusLightingMode.EnergyFlow; }
         internal static FocusLightingMode ResolveLighting(int value, bool legacyGlow)
         {
             int normalized = NormalizeLighting(value);
@@ -110,6 +151,27 @@ namespace TaskbarSelect
         }
         internal static Color Accent(string preset, bool dark)
         { Palette palette = Find(preset); return dark ? palette.DarkAccent : palette.LightAccent; }
+        internal static Color ControlAccent(string preset, bool dark)
+        { Palette palette = Find(preset); return dark ? palette.DarkControl : palette.LightControl; }
+        internal static Color Hover(string preset, bool dark)
+        { Palette palette = Find(preset); return dark ? palette.DarkHover : palette.LightHover; }
+
+        // Keep the original numeric preset IDs. A separate tag identifies
+        // exactly three RGB bytes in the existing numeric accent field.
+        const int CustomTag = 0x1000000;
+        internal static int AccentCode(string preset)
+        {
+            Palette p = Find(preset);
+            int rgb;
+            return AccentColors.TryRgb(p.Name, out rgb) ? CustomTag | rgb : Array.IndexOf(palettes, p);
+        }
+        internal static bool ValidAccentCode(long code)
+        { return (code >= 0 && code < palettes.Length) || (code >= CustomTag && code < 2 * CustomTag); }
+        internal static string AccentFromCode(int code)
+        {
+            if (!ValidAccentCode(code)) throw new ArgumentOutOfRangeException("code");
+            return code < CustomTag ? palettes[code].Name : AccentColors.Hex(code);
+        }
         internal static Color Neutral(bool dark) { return dark ? Rgb(0x535B65) : Rgb(0xC8CDD4); }
         internal static Color Frame(string preset, bool dark)
         { Palette palette = Find(preset); return Blend(dark ? palette.DarkFrame : palette.LightFrame, Neutral(dark), 55); }

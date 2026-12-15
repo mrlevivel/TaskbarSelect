@@ -12,7 +12,9 @@ namespace TaskbarSelect
         internal const uint Untrusted = 0, Low = 0x1000, Medium = 0x2000, MediumPlus = 0x2100, High = 0x3000, System = 0x4000;
         const uint QueryLimitedInformation = 0x1000, TokenQuery = 8;
         const int TokenElevation = 20, TokenIntegrityLevel = 25, MaximumTokenBytes = 4096, MaximumPathCharacters = 32768;
-        const int InvalidData = 13;
+        const int InvalidData = 13, InsufficientBuffer = 122, InitialPathCharacters = 260;
+        internal delegate int ProcessImageQuery<T>(T process, StringBuilder image, ref int length);
+        static readonly ProcessImageQuery<KernelHandle> queryProcessImage = QueryProcessImage;
 
         internal sealed class Info
         {
@@ -66,12 +68,31 @@ namespace TaskbarSelect
             if (process == 0) return null;
             using (var handle = OpenProcess(QueryLimitedInformation, false, process)) {
                 if (handle.IsInvalid) return null;
-                var name = new StringBuilder(MaximumPathCharacters);
-                int length = name.Capacity;
-                if (!QueryFullProcessImageName(handle, 0, name, ref length) || length <= 0 || length >= MaximumPathCharacters || name.Length != length)
-                    return null;
-                return name.ToString();
+                int error;
+                return ReadProcessImage(handle, queryProcessImage, out error);
             }
+        }
+        static int QueryProcessImage(KernelHandle handle, StringBuilder image, ref int length)
+        {
+            if (QueryFullProcessImageName(handle, 0, image, ref length)) return 0;
+            int error = Marshal.GetLastWin32Error();
+            return error == 0 ? InvalidData : error;
+        }
+        // The focus snapshot holds a raw handle while Path owns a safe one.
+        // Retry on the original handle only, without caching by recycled PID.
+        internal static string ReadProcessImage<T>(T process, ProcessImageQuery<T> query, out int error)
+        {
+            var image = new StringBuilder(InitialPathCharacters);
+            int length = image.Capacity;
+            error = query(process, image, ref length);
+            if (error == InsufficientBuffer) {
+                image = new StringBuilder(MaximumPathCharacters);
+                length = image.Capacity;
+                error = query(process, image, ref length);
+            }
+            if (error != 0) return null;
+            if (length <= 0 || length >= image.Capacity || image.Length != length) { error = InvalidData; return null; }
+            return image.ToString();
         }
         internal static Info Read(uint process)
         {

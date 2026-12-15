@@ -2,7 +2,6 @@ using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
-using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Threading;
 using System.Windows.Forms;
@@ -15,7 +14,6 @@ namespace TaskbarSelect
         [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
         [DllImport("user32.dll")] static extern bool SetForegroundWindow(IntPtr window);
         [DllImport("user32.dll")] static extern bool IsIconic(IntPtr window);
-        static readonly FieldInfo returnRecord = typeof(TaskbarMover).GetField("lastMove", BindingFlags.Instance | BindingFlags.NonPublic);
 
         sealed class FixtureWindow : Form
         {
@@ -28,7 +26,7 @@ namespace TaskbarSelect
             internal readonly IntPtr Source, Target;
             internal readonly Native.MonitorInfo TargetInfo;
             internal readonly WindowHistory.Entry PriorBefore, CandidateBefore;
-            internal readonly object EarlierReturn;
+            internal readonly TaskbarMover.ReturnPlacement EarlierReturn;
             internal readonly FormWindowState State;
 
             internal Fixture(List<IntPtr> monitors, List<Native.MonitorInfo> infos,
@@ -46,7 +44,7 @@ namespace TaskbarSelect
                     assert(PriorBefore != null && Mover.MoveToMonitor(Prior.Handle, Target) && Mover.CanUndo,
                         "Recovery fixture establishes a real earlier move with Undo");
                     Application.DoEvents();
-                    EarlierReturn = returnRecord.GetValue(Mover);
+                    EarlierReturn = Mover.ReturnFor(Prior.Handle);
                     assert(EarlierReturn != null, "Recovery fixture establishes immediate-return memory");
                     Candidate.WindowState = state; Application.DoEvents();
                     CandidateBefore = WindowHistory.Capture(Candidate.Handle);
@@ -66,7 +64,8 @@ namespace TaskbarSelect
             }
             internal void CheckPartialUndo(Action<bool, string> assert)
             {
-                assert(returnRecord.GetValue(Mover) == null, "A partial native mutation invalidates the earlier immediate-return record");
+                assert(Mover.ReturnFor(Prior.Handle) == null && Mover.ReturnFor(Candidate.Handle) == null,
+                    "A partial native mutation invalidates earlier and tentative return records");
                 assert(Mover.CanUndo && Mover.Undo(), "A partially applied move retains its own recovery Undo"); Application.DoEvents();
                 var restored = WindowHistory.Capture(Candidate.Handle);
                 assert(restored != null && SamePlacement(CandidateBefore, restored) && Native.MonitorFromWindow(Candidate.Handle, 2) == Source &&
@@ -115,7 +114,7 @@ namespace TaskbarSelect
                 assert(unchanged != null && SamePlacement(fixture.CandidateBefore, unchanged) && fixture.Candidate.WindowState == state &&
                     Native.MonitorFromWindow(fixture.Candidate.Handle, 2) == fixture.Source,
                     "Missing capture leaves the owned window's placement and state unchanged");
-                assert(Object.ReferenceEquals(returnRecord.GetValue(fixture.Mover), fixture.EarlierReturn),
+                assert(Object.ReferenceEquals(fixture.Mover.ReturnFor(fixture.Prior.Handle), fixture.EarlierReturn),
                     "Missing capture preserves the previous immediate-return record");
                 fixture.CheckEarlierUndo(assert);
             }
@@ -138,7 +137,7 @@ namespace TaskbarSelect
                 assert(unchanged != null && SamePlacement(fixture.CandidateBefore, unchanged) && fixture.Candidate.WindowState == state &&
                     Native.MonitorFromWindow(fixture.Candidate.Handle, 2) == fixture.Source,
                     "A failed initial native operation leaves state and placement unchanged");
-                assert(Object.ReferenceEquals(returnRecord.GetValue(fixture.Mover), fixture.EarlierReturn),
+                assert(Object.ReferenceEquals(fixture.Mover.ReturnFor(fixture.Prior.Handle), fixture.EarlierReturn),
                     "Initial native failure preserves previous immediate-return memory");
                 fixture.CheckEarlierUndo(assert);
             }

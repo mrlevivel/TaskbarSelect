@@ -271,7 +271,14 @@ internal sealed class PreviewTester : IDisposable
     void ReadUntilStopped()
     {
         Frame previous=null;long resolved=0;
-        int epoch=Volatile.Read(ref readerEpoch);
+        int epoch=Volatile.Read(ref readerEpoch), version=0;
+        // Enumeration is synchronous on this reader. Keep one cancellation
+        // callback for its lifetime, including idle and cached-frame polls.
+        Func<bool> current=delegate {
+            return !stopping && ReaderActive && epoch==Volatile.Read(ref readerEpoch) &&
+                version==Volatile.Read(ref generation);
+        };
+        WindowCatalog.WindowScan scan=WindowCatalog.ScanWindows;
         bool usedShellCache=false;
         while(!stopping)
         {
@@ -282,7 +289,7 @@ internal sealed class PreviewTester : IDisposable
                 if(usedShellCache) { ShellCards.CloseThreadCache();usedShellCache=false; }
             }
             if(!ReaderActive) { wake.WaitOne();continue; }
-            int version=Volatile.Read(ref generation);
+            version=Volatile.Read(ref generation);
             int delay=60;
             try
             {
@@ -326,25 +333,8 @@ internal sealed class PreviewTester : IDisposable
                         if(cards[i].Caption!=previous.Items[i].Card.Caption || cards[i].CanInvoke!=previous.Items[i].Card.CanInvoke ||
                             cards[i].Body.IsEmpty!=previous.Items[i].Card.Body.IsEmpty || !NativeTaskbar.Near(cards[i].Outer,previous.Items[i].Card.Outer))
                         {reuse=false;break;}
-                    int matches=0;
-                    for(int i=0;i<cards.Length;i++)
-                    {
-                        if(epoch!=Volatile.Read(ref readerEpoch)) break;
-                        var card=cards[i];
-                        var match=new Match{Card=card};
-                        if(!card.Body.IsEmpty && card.Caption.Length>0 && box.Contains(card.Outer) && card.Outer.Contains(card.Body))
-                            ReadMatch(match,reuse ? previous.Items[i] : null);
-                        map.Items[i]=match;
-                    }
-                    if(epoch!=Volatile.Read(ref readerEpoch)) continue;
-                    for(int i=0;i<map.Items.Length;i++)
-                    {
-                        if(map.Items[i].Window==IntPtr.Zero) continue;
-                        bool duplicate=false;
-                        for(int j=i+1;j<map.Items.Length;j++) if(map.Items[j].Window==map.Items[i].Window)
-                        {map.Items[j].Window=IntPtr.Zero;duplicate=true;}
-                        if(duplicate) map.Items[i].Window=IntPtr.Zero; else matches++;
-                    }
+                    int matches=ReadMatches(map,cards,reuse ? previous : null,current,scan);
+                    if(matches<0) continue;
                     if(!reuse) resolved=Now;
                     if(NativeTaskbar.Near(box,NativeTaskbar.Bounds(host)))
                     {
@@ -371,23 +361,54 @@ internal sealed class PreviewTester : IDisposable
         }
     }
     string lastReadError;
-    internal void ReadMatch(Match match, Match cached)
+    static bool UsableCard(PreviewCard card, Rect bounds)
     {
-        if(cached!=null)
+        return !card.Body.IsEmpty && !String.IsNullOrEmpty(card.Caption) &&
+            bounds.Contains(card.Outer) && card.Outer.Contains(card.Body);
+    }
+
+    // A cancelled frame is discarded by the reader. A failed enumeration
+    // retains only card geometry so hits on unresolved cards stay unowned.
+    internal int ReadMatches(Frame map, PreviewCard[] cards, Frame cached, Func<bool> current, WindowCatalog.WindowScan scan)
+    {
+        WindowCatalog.CaptionBatch query=null;
+        if(cached==null)
         {
-            uint owner;
-            if(cached.Window==IntPtr.Zero || NativeTaskbar.GetWindowThreadProcessId(cached.Window,out owner)!=cached.Thread ||
-                owner!=cached.Owner) return;
-            match.Window=cached.Window;
-            match.Owner=cached.Owner;
-            match.Thread=cached.Thread;
-            match.Started=cached.Started;
-            match.AppKey=cached.AppKey;
-            match.RequiresAdministrator=cached.RequiresAdministrator;
-            return;
+            query=new WindowCatalog.CaptionBatch();
+            foreach(var card in cards)
+                if(UsableCard(card,map.Bounds)) query.Request(card.Caption);
+            if(!query.Scan(scan,current)) query=null;
         }
 
-        var candidate=WindowCatalog.ResolveCandidate(match.Card.Caption);
+        int matches=0;
+        for(int i=0;i<cards.Length;i++)
+        {
+            if(!current()) return -1;
+            var card=cards[i];
+            var match=map.Items[i]=new Match{Card=card};
+            if(!UsableCard(card,map.Bounds)) continue;
+            if(cached!=null) ReuseMatch(match,cached.Items[i]);
+            else if(query!=null) ReadIdentity(match,query.Resolve(card.Caption));
+            if(match.Window!=IntPtr.Zero) matches++;
+        }
+        return current() ? matches : -1;
+    }
+
+    static void ReuseMatch(Match match, Match cached)
+    {
+        uint owner;
+        if(cached.Window==IntPtr.Zero || NativeTaskbar.GetWindowThreadProcessId(cached.Window,out owner)!=cached.Thread ||
+            owner!=cached.Owner) return;
+        match.Window=cached.Window;
+        match.Owner=cached.Owner;
+        match.Thread=cached.Thread;
+        match.Started=cached.Started;
+        match.AppKey=cached.AppKey;
+        match.RequiresAdministrator=cached.RequiresAdministrator;
+    }
+
+    void ReadIdentity(Match match, WindowCatalog.Candidate candidate)
+    {
         if(candidate==null) return;
         match.Window=candidate.Window;
         match.Owner=candidate.Process;

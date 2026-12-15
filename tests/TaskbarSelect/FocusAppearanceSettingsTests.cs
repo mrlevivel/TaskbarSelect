@@ -15,6 +15,7 @@ namespace TaskbarSelect
         internal static void Run(Action<bool, string> check)
         {
             JsonComparisonChecks(check);
+            CustomAccentTests.Run(check);
             DefaultsAndValidation(check);
             FreshProfileAndExistingPreferences(check);
             Palettes(check);
@@ -66,7 +67,7 @@ namespace TaskbarSelect
                     FocusAppearance.FrameLabel(value) == (expected == 0 ? "Off" : "Focus frame") && settings.FocusIndicatorStyle == expected,
                     "The single displayed frame maps both legacy enabled styles to Inset edge without rewriting the stored value: " + value);
             }
-            foreach (string value in new[] { null, "", " ", "Unknown", "#ff0000", "Original\u0000", "ForestGreen" })
+            foreach (string value in new[] { null, "", " ", "Unknown", "#ff00gg", "Original\u0000", "ForestGreen" })
                 check(new Settings { AccentPreset = value }.AccentPreset == "Original",
                     "Invalid accent names safely use Original: " + (value ?? "null"));
             foreach (string preset in FocusAppearance.Presets) {
@@ -82,7 +83,7 @@ namespace TaskbarSelect
             check(FocusAppearance.Presets[0] == "Original" && FocusAppearance.AccentLabels[0] == "Teal" &&
                 FocusAppearance.AccentLabels.SequenceEqual(FocusAppearance.Presets.Select(FocusAppearance.AccentLabel)) &&
                 FocusAppearance.Labels.SequenceEqual(new[] { "Off", "Muted frame", "Inset edge" }) &&
-                FocusAppearance.LightingLabels.SequenceEqual(new[] { "None", "Soft glow", "Illuminated", "Energy flow" }) &&
+                FocusAppearance.LightingLabels.SequenceEqual(new[] { "None", "Soft glow", "Illuminated", "Energy flow", "Settle", "Corners" }) &&
                 FocusAppearance.FinishLabels.SequenceEqual(new[] { "Muted edge", "Accent outline" }),
                 "Public-facing choices cannot mutate the helper's canonical palette or labels");
             Settings malformed = new JavaScriptSerializer().Deserialize<Settings>("{\"FocusIndicatorStyle\":999,\"AccentPreset\":null}");
@@ -93,13 +94,13 @@ namespace TaskbarSelect
                 check(explicitGlow.FocusIndicatorGlow == glow && explicitGlow.FocusIndicatorLighting == -1 && explicitGlow.FocusIndicatorStyle == 0 && explicitGlow.AccentPreset == "Original" &&
                     FocusAppearance.ResolveLighting(explicitGlow.FocusIndicatorLighting, glow) == (glow ? FocusLightingMode.SubtleGlow : FocusLightingMode.None),
                     "Legacy glow JSON maps to the same visual without enabling the focus indicator or upgrading the effect: " + glow);
-                foreach (int value in new[] { Int32.MinValue, -100, -1, 0, 1, 2, 3, 4, 100, Int32.MaxValue }) {
+                foreach (int value in new[] { Int32.MinValue, -100, -1, 0, 1, 2, 3, 4, 5, 6, 7, 100, Int32.MaxValue }) {
                     var lighting = new JavaScriptSerializer().Deserialize<Settings>("{\"FocusIndicatorLighting\":" + value + ",\"FocusIndicatorGlow\":" + (glow ? "true" : "false") + "}");
-                    int expected = value >= 0 && value <= 3 ? value : -1;
+                    int expected = value == 4 ? 5 : value >= 0 && value <= 6 ? value : -1;
                     FocusLightingMode resolved = expected >= 0 ? (FocusLightingMode)expected : glow ? FocusLightingMode.SubtleGlow : FocusLightingMode.None;
                     check(lighting.FocusIndicatorLighting == expected && FocusAppearance.NormalizeLighting(value) == expected &&
                         FocusAppearance.NormalizeLighting(lighting.FocusIndicatorLighting) == expected,
-                        "Persisted lighting accepts four choices or the migration sentinel and normalizes invalid values safely: " + value + "/" + glow);
+                        "Persisted lighting migrates old Glide to Settle, accepts six choices or the legacy sentinel and normalizes invalid values safely: " + value + "/" + glow);
                     check(FocusAppearance.ResolveLighting(lighting.FocusIndicatorLighting, lighting.FocusIndicatorGlow) == resolved &&
                         FocusAppearance.ResolveLighting(value, glow) == resolved,
                         "Explicit lighting overrides the legacy glow flag; invalid or missing values preserve its original effect: " + value + "/" + glow);
@@ -322,7 +323,7 @@ namespace TaskbarSelect
                 foreach (string preset in FocusAppearance.Presets)
                 foreach (int mode in new[] { 0, 1, 2 })
                 foreach (int finish in new[] { 0, 1 })
-                foreach (int lighting in new[] { -1, 0, 1, 2, 3 })
+                foreach (int lighting in Enumerable.Range(-1, 8))
                 foreach (bool glow in new[] { false, true }) {
                     var settings = new Settings {
                         AccentPreset = preset, FocusIndicatorStyle = mode, FocusIndicatorFinish = finish, FocusIndicatorGlow = glow, FocusIndicatorLighting = lighting, WindowShelfActivationWidth = 640,
@@ -335,12 +336,12 @@ namespace TaskbarSelect
                     settings.MonitorAliases.Add("owned-display", "Owned neutral display");
                     settings.ExcludedApps.Add(new AppRule { Key = "exe:owned-fixture", Name = "Owned fixture" });
                     Settings copy = settings.Copy();
-                    check(copy.AccentPreset == preset && copy.FocusIndicatorStyle == mode && copy.FocusIndicatorFinish == finish && copy.FocusIndicatorGlow == glow && copy.FocusIndicatorLighting == lighting &&
+                    check(copy.AccentPreset == preset && copy.FocusIndicatorStyle == mode && copy.FocusIndicatorFinish == finish && copy.FocusIndicatorGlow == glow && copy.FocusIndicatorLighting == (lighting == 4 ? 5 : lighting) &&
                         FocusAppearance.ResolveLighting(copy.FocusIndicatorLighting, copy.FocusIndicatorGlow) == FocusAppearance.ResolveLighting(lighting, glow) &&
                         copy.CloseWindowShortcut == settings.CloseWindowShortcut && copy.SearchAppsShortcut == settings.SearchAppsShortcut,
                         "Settings.Copy retains explicit and legacy lighting choices: " + preset + "/" + mode + "/lighting " + lighting + "/glow " + glow);
                     Program.Save(settings, path); Settings loaded = Program.Load(path);
-                    check(loaded.AccentPreset == preset && loaded.FocusIndicatorStyle == mode && loaded.FocusIndicatorFinish == finish && loaded.FocusIndicatorGlow == glow && loaded.FocusIndicatorLighting == lighting &&
+                    check(loaded.AccentPreset == preset && loaded.FocusIndicatorStyle == mode && loaded.FocusIndicatorFinish == finish && loaded.FocusIndicatorGlow == glow && loaded.FocusIndicatorLighting == (lighting == 4 ? 5 : lighting) &&
                         FocusAppearance.ResolveLighting(loaded.FocusIndicatorLighting, loaded.FocusIndicatorGlow) == FocusAppearance.ResolveLighting(lighting, glow) &&
                         loaded.WindowShelfActivationWidth == 640 && loaded.WindowShelfActivationHeight == 42 && loaded.WindowShelfHoverDelayMs == 700 &&
                         loaded.MoveWindowsToClickedTaskbar && loaded.AllowMovingFullscreenApps && !loaded.ScaleWindowSizeToMonitor && loaded.UndoMoveShortcut == 0 &&
@@ -353,10 +354,10 @@ namespace TaskbarSelect
                     settings.AccentPreset = preset == "Original" ? "Coral" : "Original"; settings.FocusIndicatorStyle = (mode + 1) % 3;
                     settings.FocusIndicatorFinish = 1 - finish;
                     settings.FocusIndicatorGlow = !glow;
-                    settings.FocusIndicatorLighting = (lighting + 1) % 4;
+                    settings.FocusIndicatorLighting = (lighting + 1) % 7;
                     settings.HiddenIdentities.Clear(); settings.MonitorAliases.Clear();
                     check(history.Peek.Settings.AccentPreset == preset && history.Peek.Settings.FocusIndicatorStyle == mode && history.Peek.Settings.FocusIndicatorGlow == glow &&
-                        history.Peek.Settings.FocusIndicatorFinish == finish && history.Peek.Settings.FocusIndicatorLighting == lighting &&
+                        history.Peek.Settings.FocusIndicatorFinish == finish && history.Peek.Settings.FocusIndicatorLighting == (lighting == 4 ? 5 : lighting) &&
                         history.Peek.Settings.HiddenIdentities.Count == 1 && history.Peek.Settings.MonitorAliases.Count == 1,
                         "Settings history retains independent lighting and display recovery choices: " + preset + "/" + mode + "/lighting " + lighting + "/glow " + glow);
                 }
@@ -375,7 +376,7 @@ namespace TaskbarSelect
             try {
                 foreach (int finish in new[] { 0, 1 })
                 foreach (int style in new[] { 0, 1, 2 })
-                foreach (int lighting in new[] { -1, 0, 1, 2, 3 })
+                foreach (int lighting in Enumerable.Range(-1, 8))
                 foreach (bool glow in new[] { false, true }) {
                     var settings = new Settings {
                         FocusIndicatorFinish = finish, FocusIndicatorStyle = style, FocusIndicatorLighting = lighting,
@@ -543,15 +544,15 @@ namespace TaskbarSelect
                         ", tabDisplay=" + tabs.DisplayRectangle + ", previousPage=" + previousPage + ", page=" + page.ClientSize + ", content=" + appearance.ClientSize);
                     ToggleSwitch mode = appearance.FocusFrame;
                     AppearanceChoiceGrid finish = appearance.FinishChoices, lighting = appearance.LightingChoices, accent = appearance.AccentChoices;
-                    check(!Descendants(page).OfType<ComboBox>().Any() && mode.Checked && mode.Text == "Focus frame" &&
+                    check(!Descendants(page).OfType<ComboBox>().Any() && mode.Checked && mode.AccessibleName == "Focus frame" && mode.Text == "On" &&
                         finish.Items.SequenceEqual(FocusAppearance.FinishLabels) && finish.SelectedIndex == 0 &&
                         lighting.Items.SequenceEqual(FocusAppearance.LightingLabels) && lighting.SelectedIndex == 0 &&
                         accent.Items.SequenceEqual(FocusAppearance.Presets) && accent.SelectedItem == "Forest Green",
                         "Dedicated Appearance shows every visual option and the existing values without closed dropdowns at scale " + dpi);
                     check(!String.IsNullOrWhiteSpace(mode.AccessibleDescription) && !String.IsNullOrWhiteSpace(finish.AccessibleDescription) && !String.IsNullOrWhiteSpace(accent.AccessibleDescription) &&
-                        mode.AutoCheck && finish.Cards.Length == 2 && lighting.Cards.Length == 4 && accent.Cards.Length == FocusAppearance.Presets.Length &&
-                        Descendants(appearance).OfType<RadioButton>().Count() == 6 + FocusAppearance.Presets.Length,
-                        "Appearance has one Focus frame toggle, two frame styles, four lighting and every organized accent card with readable group help at scale " + dpi);
+                        mode.AutoCheck && finish.Cards.Length == 2 && lighting.Cards.Length == 6 && accent.Cards.Length == FocusAppearance.Presets.Length &&
+                        Descendants(appearance).OfType<RadioButton>().Count() == 8 + FocusAppearance.Presets.Length,
+                        "Appearance has one Focus frame toggle, two frame styles, six lighting and every organized accent card with readable group help at scale " + dpi);
                     check(lighting.Enabled && lighting.AccessibleDescription == SettingsForm.FocusIndicatorLightingHelp &&
                         !String.IsNullOrWhiteSpace(appearance.CombinedPreview.AccessibleDescription) &&
                         finish.Enabled && appearance.CombinedPreview.Finish == FocusFrameFinish.MutedEdge &&
@@ -597,12 +598,13 @@ namespace TaskbarSelect
                     controller.Settings.FocusIndicatorGlow = false; controller.Settings.FocusIndicatorStyle = 0; controller.Revision++; form.UpdateStatus();
                     check(lighting.SelectedIndex == 0 && !lighting.Enabled && !controller.Settings.FocusIndicatorGlow && controller.History.Peek == null,
                         "The disabled lighting control retains the legacy plain-frame choice at scale " + dpi);
-                    foreach (int choice in new[] { 0, 1, 2, 3 }) {
-                        controller.Settings.FocusIndicatorLighting = choice; controller.Settings.FocusIndicatorGlow = true; controller.Revision++; form.UpdateStatus();
-                        check(lighting.SelectedIndex == choice && !lighting.Enabled && controller.Settings.FocusIndicatorLighting == choice && controller.Settings.FocusIndicatorGlow && controller.History.Peek == null,
+                    foreach (int choice in new[] { 0, 1, 2, 4, 5, 3 }) {
+                        int stored = choice < 4 ? choice : choice + 1;
+                        controller.Settings.FocusIndicatorLighting = stored; controller.Settings.FocusIndicatorGlow = true; controller.Revision++; form.UpdateStatus();
+                        check(lighting.SelectedIndex == choice && !lighting.Enabled && controller.Settings.FocusIndicatorLighting == stored && controller.Settings.FocusIndicatorGlow && controller.History.Peek == null,
                             "Off retains every explicit lighting choice and gives it priority over the legacy flag: " + choice + "/" + dpi);
                         controller.Settings.FocusIndicatorStyle = 2; controller.Revision++; form.UpdateStatus();
-                        check(lighting.SelectedIndex == choice && lighting.Enabled && controller.Settings.FocusIndicatorLighting == choice && controller.History.Peek == null,
+                        check(lighting.SelectedIndex == choice && lighting.Enabled && controller.Settings.FocusIndicatorLighting == stored && controller.History.Peek == null,
                             "An eligible style re-enables the same explicit lighting choice without a save/history action: " + choice + "/" + dpi);
                         controller.Settings.FocusIndicatorStyle = 0; controller.Revision++; form.UpdateStatus();
                     }
@@ -685,31 +687,22 @@ namespace TaskbarSelect
                 check(choiceCommand.DeclaringType == nativeCommand.DeclaringType && choiceDialog.DeclaringType == nativeDialog.DeclaringType,
                     "The " + grid.AccessibleName + " cards inherit native radio command and dialog keyboard routes at scale " + dpi);
                 foreach (AppearanceChoiceCard card in cards) {
-                    Rectangle title = card.TitleBounds, description = card.DescriptionBounds, preview = card.PreviewBounds, radio = card.RadioBounds;
-                    Size titleText;
-                    using (var titleFont = new Font(card.Font, FontStyle.Bold))
-                        titleText = TextRenderer.MeasureText(card.Text, titleFont, new Size(Math.Max(1, title.Width), Int32.MaxValue),
-                            TextFormatFlags.WordBreak | TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding);
-                    Size descriptionText = TextRenderer.MeasureText(card.Description, card.Font, new Size(Math.Max(1, description.Width), Int32.MaxValue),
-                        TextFormatFlags.WordBreak | TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding);
-                    check(card.Width > 0 && card.Height > 0 && grid.ClientRectangle.Contains(card.Bounds) &&
-                        content.ClientRectangle.Contains(BoundsIn(card, content)) &&
-                        card.ClientRectangle.Contains(title) && card.ClientRectangle.Contains(preview) && card.ClientRectangle.Contains(radio) &&
-                        (card.Kind == AppearanceChoiceKind.Accent ? description.IsEmpty : card.ClientRectangle.Contains(description) && description.Height >= descriptionText.Height) &&
-                        title.Width >= titleText.Width && title.Height >= titleText.Height &&
-                        !title.IntersectsWith(description) && !title.IntersectsWith(preview) && !description.IntersectsWith(preview) &&
-                        !radio.IntersectsWith(title) && !radio.IntersectsWith(preview) && !radio.IntersectsWith(description),
-                        "The complete " + card.Text + " label, explanation and visual fit without overlap at scale " + dpi +
-                        ": card=" + card.Bounds + ", grid=" + grid.ClientRectangle + ", content=" + content.ClientRectangle +
-                        ", inContent=" + BoundsIn(card, content) + ", title=" + title + "/" + titleText +
-                        ", description=" + description + "/" + descriptionText + ", preview=" + preview + ", radio=" + radio);
+                    Rectangle title = card.TitleBounds, preview = card.PreviewBounds, radio = card.RadioBounds;
                     if (card.Kind == AppearanceChoiceKind.Accent) {
-                        double scale = dpi / 96.0;
-                        check(card.Width <= Math.Ceiling(180 * scale) && card.Height <= Math.Ceiling(64 * scale) &&
-                            preview.Width == preview.Height && preview.Width <= Math.Ceiling(32 * scale) &&
-                            preview.Right <= title.Left && title.Right <= radio.Left &&
-                            card.MaximumAccentWidth <= Math.Ceiling(180 * scale) && card.MinimumAccentHeight <= Math.Ceiling(64 * scale),
-                            "Each accent stays a compact horizontal named chip with a small square swatch and separate radio at scale " + dpi + ": " + card.Text);
+                        check(title.IsEmpty && radio.IsEmpty && preview.Width == preview.Height && preview.Width > 0 &&
+                            card.ClientRectangle.Contains(preview) && card.AccessibleName.Contains(card.Text),
+                            "The accent chip has a square swatch and accessible label at " + dpi + ": " + card.Text);
+                    } else {
+                        Size text = TextRenderer.MeasureText(card.Text, card.Font, new Size(Math.Max(1, title.Width), Int32.MaxValue),
+                            TextFormatFlags.WordBreak | TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding);
+                        check(card.ClientRectangle.Contains(radio) && card.ClientRectangle.Contains(title) &&
+                            title.Width >= text.Width && title.Height >= text.Height && !title.IntersectsWith(radio),
+                            "The label and selection mark fit at " + dpi + ": " + card.Text + "/" + title + "/" + text);
+                        if (card.Kind == AppearanceChoiceKind.Finish)
+                            check(card.ClientRectangle.Contains(preview) && !preview.IntersectsWith(title) &&
+                                (card.WidthBounds.IsEmpty || (card.ClientRectangle.Contains(card.WidthBounds) &&
+                                !card.WidthBounds.IntersectsWith(title) && !card.WidthBounds.IntersectsWith(radio))),
+                                "The sample, style, optional pixel width and radio have separate space at " + dpi + ": " + card.Text);
                     }
                     check(cards.Where(other => other != card).All(other => !other.Bounds.IntersectsWith(card.Bounds)),
                         "The " + card.Text + " native hit target does not overlap any neighboring choice at scale " + dpi);
@@ -720,9 +713,9 @@ namespace TaskbarSelect
             }
             FamilyChoiceLayout(appearance.AccentChoices, page, content, dpi, check);
             Control combined = appearance.CombinedPreview;
-            check(combined.Width > 0 && combined.Height > 0 && !combined.TabStop && !String.IsNullOrWhiteSpace(combined.AccessibleName) &&
+            check(combined.Width > 0 && combined.Height > 0 && combined.TabStop && !String.IsNullOrWhiteSpace(combined.AccessibleName) &&
                 content.ClientRectangle.Contains(BoundsIn(combined, content)),
-                "The combined appearance preview is contained and does not take keyboard focus at scale " + dpi);
+                "The combined appearance preview is contained and keyboard accessible at scale " + dpi);
             page.ScrollControlIntoView(combined); Layout(page);
             check(page.ClientRectangle.Contains(BoundsIn(combined, page)),
                 "The whole combined appearance preview is reachable in the native viewport at scale " + dpi);
@@ -730,43 +723,24 @@ namespace TaskbarSelect
         }
         static void FamilyChoiceLayout(AppearanceChoiceGrid accents, TabPage page, Control content, int dpi, Action<bool, string> check)
         {
-            string[] labels = FocusAppearance.AccentFamilyLabels;
-            string[] displayNames = labels.SelectMany(FocusAppearance.AccentFamilyPresets).ToArray();
-            Label[] headings = accents.FamilyHeadings;
-            AppearanceChoiceCard[] displayOrder = accents.DisplayOrder;
+            string[] displayNames = FocusAppearance.AccentFamilyLabels.SelectMany(FocusAppearance.AccentFamilyPresets).ToArray();
+            AppearanceChoiceCard[] order = accents.DisplayOrder;
             check(accents.Items.SequenceEqual(FocusAppearance.Presets) && accents.Cards.Select(card => card.PresetName).SequenceEqual(FocusAppearance.Presets) &&
                 accents.Cards.Select(card => card.Text).SequenceEqual(FocusAppearance.AccentLabels) &&
-                displayOrder.Select(card => card.PresetName).SequenceEqual(displayNames) && headings.Select(heading => heading.Text).SequenceEqual(labels),
-                "Family layout preserves canonical saved-color indices while exposing the intended organized visual order at scale " + dpi);
-            check(accents.Cards.All(card => Object.ReferenceEquals(card.Parent, accents)) &&
-                accents.Cards.All(card => card.AccessibleName == FocusAppearance.AccentLabel(card.PresetName) &&
-                    card.AccessibleDescription.IndexOf("Color family: " + FocusAppearance.AccentFamily(card.PresetName), StringComparison.Ordinal) >= 0) &&
-                displayOrder.Select(card => card.TabIndex).SequenceEqual(Enumerable.Range(0, displayOrder.Length)) &&
-                accents.Cards.OrderBy(card => card.Top).ThenBy(card => card.Left).Select(card => card.PresetName).SequenceEqual(displayNames) &&
-                accents.Controls.Cast<Control>().Select(control => control.Text).SequenceEqual(labels.SelectMany(label => new[] { label }.Concat(FocusAppearance.AccentFamilyPresets(label).Select(FocusAppearance.AccentLabel)))),
-                "All color cards remain one native radio group with keyboard and geometric reading order following their families at scale " + dpi);
-            foreach (Label heading in headings) {
-                Size text = TextRenderer.MeasureText(heading.Text, heading.Font, new Size(Int32.MaxValue, Int32.MaxValue),
-                    TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding);
-                AppearanceChoiceCard[] members = accents.Cards.Where(card => FocusAppearance.AccentFamily(card.PresetName) == heading.Text).ToArray();
-                check(Object.ReferenceEquals(heading.Parent, accents) && !heading.TabStop && heading.AccessibleName == heading.Text &&
-                    heading.AccessibilityObject.Role == AccessibleRole.StaticText && heading.ClientSize.Width >= text.Width && heading.ClientSize.Height >= text.Height &&
-                    accents.ClientRectangle.Contains(heading.Bounds) && content.ClientRectangle.Contains(BoundsIn(heading, content)) &&
-                    members.Length > 0 && heading.Bottom <= members.Min(card => card.Top) &&
-                    accents.Cards.All(card => !card.Bounds.IntersectsWith(heading.Bounds)) &&
-                    headings.Where(other => other != heading).All(other => !other.Bounds.IntersectsWith(heading.Bounds)),
-                    "Each complete, non-focusable family heading fits above its named cards without overlapping choices at scale " + dpi + ": " + heading.Text);
-                page.ScrollControlIntoView(heading); Layout(page);
-                check(page.ClientRectangle.Contains(BoundsIn(heading, page)),
-                    "Each family heading can be reached in the native Appearance viewport at scale " + dpi + ": " + heading.Text);
-            }
-            Label[] returnedHeadings = accents.FamilyHeadings; returnedHeadings[0] = null;
-            AppearanceChoiceCard[] returnedOrder = accents.DisplayOrder; returnedOrder[0] = null;
-            check(accents.FamilyHeadings[0] != null && accents.DisplayOrder[0] != null &&
-                accents.Cards.Count(card => card.Checked) == 1,
-                "Family metadata arrays are defensive copies and layout keeps exactly one selected accent across all families at scale " + dpi);
+                order.Select(card => card.PresetName).SequenceEqual(displayNames),
+                "All named colors retain canonical storage order and family display order at scale " + dpi);
+            check(accents.Controls.Cast<Control>().SequenceEqual(order.Cast<Control>().Concat(new Control[] { accents.CustomButton })) &&
+                accents.CustomButton.TabIndex == order.Length && order.Select(c => c.TabIndex).SequenceEqual(Enumerable.Range(0, order.Length)) &&
+                order.OrderBy(c => c.Top).ThenBy(c => c.Left).SequenceEqual(order) &&
+                order.All(c => c.AccessibleDescription.Contains(FocusAppearance.AccentFamily(c.PresetName))),
+                "Palette order matches native keyboard order and exposes the color family at scale " + dpi);
+            check(content.ClientRectangle.Contains(BoundsIn(accents, content)) && accents.Width <= page.ClientSize.Width &&
+                order.All(c => accents.ClientRectangle.Contains(c.Bounds) && !c.Bounds.IntersectsWith(accents.CustomButton.Bounds)) &&
+                accents.ClientRectangle.Contains(accents.CustomButton.Bounds),
+                "All swatches are contained within the page at scale " + dpi);
+            order[0] = null;
+            check(accents.DisplayOrder[0] != null, "The returned display order cannot change the native palette");
         }
-
         static string Serialize(Settings settings) { return new JavaScriptSerializer().Serialize(settings); }
         internal static bool SameJson(string expected, string actual)
         {
@@ -922,10 +896,10 @@ namespace TaskbarSelect
                             SameJson(ReleasedPreferences(controller.Settings), released),
                             "Frame selection preserves legacy glow, the recoverable previous state and every unrelated preference: " + choice);
                     }
-                    foreach (int choice in new[] { 0, 1, 2, 3 }) {
+                    foreach (int choice in new[] { 0, 1, 2, 4, 5, 3 }) {
                         Settings previous = controller.Settings.Copy(); int revision = controller.Revision, previousEvents = lightingEvents;
                         ClickChoice(appearance.LightingChoices.Cards[choice]);
-                        check(controller.Settings.FocusIndicatorLighting == choice && Program.Load().FocusIndicatorLighting == choice &&
+                        check(controller.Settings.FocusIndicatorLighting == (choice < 4 ? choice : choice + 1) && Program.Load().FocusIndicatorLighting == controller.Settings.FocusIndicatorLighting &&
                             appearance.LightingChoices.SelectedIndex == choice && appearance.LightingChoices.Cards.Count(card => card.Checked) == 1 &&
                             appearance.LightingChoices.Cards[choice].Checked && lightingEvents == previousEvents + 1 && controller.Revision == revision + 1 &&
                             SameJson(Serialize(controller.History.Peek.Settings), Serialize(previous)),
@@ -972,7 +946,6 @@ namespace TaskbarSelect
                 }
                 var grid = new AppearancePage();
                 AppearanceChoiceCard[] ownedCards = grid.FinishChoices.Cards.Concat(grid.LightingChoices.Cards).Concat(grid.AccentChoices.Cards).ToArray();
-                Label[] ownedFamilyHeadings = grid.AccentChoices.FamilyHeadings;
                 using (grid) {
                     AppearanceChoiceGrid choices = grid.LightingChoices;
                     int notifications = 0; choices.SelectedIndexChanged += delegate { notifications++; };
@@ -984,12 +957,12 @@ namespace TaskbarSelect
                         "The guarded populate API can clear a selection with one notification and no checked option");
                     string[] items = choices.Items; items[0] = "changed";
                     AppearanceChoiceCard[] cards = choices.Cards; cards[0] = null;
-                    check(choices.Items[0] == "None" && choices.Cards[0] != null && choices.Cards.Length == 4,
+                    check(choices.Items[0] == "None" && choices.Cards[0] != null && choices.Cards.Length == 6,
                         "Returning appearance item and card arrays cannot mutate the grid's canonical choices");
                 }
                 check(grid.IsDisposed && grid.FocusFrame.IsDisposed && grid.CombinedPreview.IsDisposed && ownedCards.All(card => card.IsDisposed) &&
-                    ownedFamilyHeadings.All(heading => heading.IsDisposed) && !grid.CombinedPreview.AnimationRunning,
-                    "Disposing the owned appearance page releases every native choice and its static preview without an animation timer");
+                    !grid.CombinedPreview.AnimationRunning,
+                    "Disposing the owned appearance page releases every native choice and stops its preview timer");
             } finally {
                 if (controller != null) {
                     controller.Mover.Dispose(); controller.UndoShortcut.Dispose();
@@ -1044,7 +1017,7 @@ namespace TaskbarSelect
                 typeof(Controller).GetField("FocusFrame", BindingFlags.Instance | BindingFlags.NonPublic).SetValue(controller, indicator);
                 foreach (int finish in new[] { 0, 1 })
                 foreach (int style in new[] { 0, 1, 2 })
-                foreach (int lighting in new[] { 0, 1, 2, 3 }) {
+                foreach (int lighting in Enumerable.Range(0, 7)) {
                     settings.FocusIndicatorFinish = finish; settings.FocusIndicatorStyle = style; settings.FocusIndicatorLighting = lighting;
                     string previous = Serialize(settings);
                     int previousPresents = surfaces.Sum(surface => surface.Presents);
@@ -1055,7 +1028,7 @@ namespace TaskbarSelect
                     } else {
                         FocusIndicatorVisual visual = surfaces.Last().Last;
                         check(indicator.Visible && visual.Finish == (FocusFrameFinish)finish && visual.Mode == FocusIndicatorMode.InsetEdge &&
-                            visual.Lighting == (FocusLightingMode)lighting && visual.AccentColor == FocusAppearance.Accent("Peach", true),
+                            visual.Lighting == (FocusLightingMode)(lighting == 4 ? 5 : lighting) && visual.AccentColor == FocusAppearance.Accent("Peach", true),
                             "Controller forwards each finish and lighting while canonicalizing both retained legacy enabled styles: " + finish + "/" + style + "/" + lighting);
                     }
                     check(SameJson(Serialize(settings), previous) && controller.History.Peek == null && controller.FocusIndicatorError == null,

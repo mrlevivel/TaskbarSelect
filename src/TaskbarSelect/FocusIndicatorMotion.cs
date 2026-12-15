@@ -11,6 +11,8 @@ namespace TaskbarSelect
         internal const int TotalMilliseconds = RevealMilliseconds + SettleMilliseconds;
         readonly Func<bool> animationsAllowed;
         long started, latest;
+        int draw, fade;
+        bool corners;
         double value;
 
         internal FocusIndicatorMotion(Func<bool> animationsAllowed)
@@ -23,16 +25,19 @@ namespace TaskbarSelect
         internal bool Visible { get; private set; }
         internal double Strength { get; private set; }
 
-        internal void Show(long now, bool reveal = true)
+        internal void Show(long now, bool reveal = true, FocusLightingMode lighting = FocusLightingMode.None)
         {
             // Repainting or changing a palette while shown must not repeatedly
             // start a new border. A new reveal requires Hide followed by Show.
             if (Visible) { Value(now); return; }
             Visible = true;
             started = latest = now;
+            corners = lighting == FocusLightingMode.Corners;
+            draw = corners ? 120 : lighting == FocusLightingMode.Settle ? 520 : RevealMilliseconds;
+            fade = corners ? 420 : lighting == FocusLightingMode.Settle ? 410 : SettleMilliseconds;
             Active = reveal && Allowed();
-            value = Active ? 0 : 1;
-            Strength = Active ? 1 : 0;
+            value = Active && !corners ? 0 : 1;
+            Strength = Active && !corners ? 1 : 0;
         }
 
         internal double Value(long now)
@@ -46,16 +51,17 @@ namespace TaskbarSelect
             // or losing short intervals to double-precision timestamp rounding.
             if (now > latest) latest = now;
             ulong elapsed = unchecked((ulong)latest - (ulong)started);
-            if (elapsed >= TotalMilliseconds) { Active = false; value = 1; Strength = 0; return value; }
-            if (elapsed >= RevealMilliseconds) {
+            if (elapsed >= (ulong)(draw + fade)) { Active = false; value = 1; Strength = 0; return value; }
+            if (elapsed >= (ulong)draw) {
                 value = 1;
-                double settling = (elapsed - RevealMilliseconds) / (double)SettleMilliseconds;
+                double settling = (elapsed - (ulong)draw) / (double)fade;
                 Strength = 1 - settling * settling * (3 - 2 * settling);
                 return value;
             }
+            if (corners) { Strength = FocusLightPass.Smooth(elapsed / (double)draw); return 1; }
             // Keep the traversal legible: the old cubic ease-out consumed most
             // of the contour before the first few budgeted Energy frames.
-            value = .5 - .5 * Math.Cos(Math.PI * elapsed / RevealMilliseconds);
+            value = .5 - .5 * Math.Cos(Math.PI * elapsed / draw);
             Strength = 1;
             return value;
         }

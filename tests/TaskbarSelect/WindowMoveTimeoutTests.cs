@@ -17,6 +17,7 @@ namespace TaskbarSelect
         [DllImport("kernel32.dll")] static extern uint WaitForSingleObject(IntPtr handle, uint milliseconds);
         [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
         [DllImport("user32.dll")] static extern bool SetForegroundWindow(IntPtr window);
+        [DllImport("user32.dll")] static extern bool InSendMessage();
 
         class OwnedWindow : Form
         {
@@ -33,7 +34,9 @@ namespace TaskbarSelect
             { MessageToBlock = message; Entered = entered; Resume = resume; Returned = returned; }
             protected override void WndProc(ref Message message)
             {
-                if (Armed && !Blocked && message.Msg == MessageToBlock) {
+                // Application.Run can position a form itself while showing it.
+                // Only stall the cross-thread change sent by the real worker.
+                if (Armed && !Blocked && message.Msg == MessageToBlock && InSendMessage()) {
                     Blocked = true; Entered.Set();
                     if (WaitForSingleObject(Resume.SafeWaitHandle.DangerousGetHandle(), 5000) != 0) WatchdogExpired = true;
                     Returned.Set();
@@ -76,8 +79,10 @@ namespace TaskbarSelect
                             form = window;
                             if (closing) return;
                             window.Show(); Pump(50);
-                            Window = window.Handle; Before = Snapshot.Read(Window);
-                            window.Armed = true; ready.Set();
+                            window.BeginInvoke((MethodInvoker)delegate {
+                                Window = window.Handle; Before = Snapshot.Read(Window);
+                                window.Armed = true; ready.Set();
+                            });
                             if (!closing) Application.Run(window);
                         }
                     } catch (Exception caught) { error = caught; }
@@ -181,6 +186,7 @@ namespace TaskbarSelect
             using (var cancellation = new System.Windows.Forms.Timer { Interval = 20 }) {
                 DetachDesktopHooks(mover, assert);
                 mover.Enabled = true;
+                assert(!target.Entered.WaitOne(0), "The target is responsive before a worker starts the move");
                 int beats = 0; long lastBeat = Stopwatch.GetTimestamp(), largestGap = 0;
                 bool cancelled = false;
                 heartbeat.Tick += delegate {
@@ -208,7 +214,8 @@ namespace TaskbarSelect
                     "An actual native timeout consumes its operation budget rather than failing early");
                 CheckHelpers(assert);
                 IntPtr foreground = GetForegroundWindow();
-                assert(foreground != target.Window && mover.CanUndo, "A timed-out target is not focused and its uncertain mutation remains undoable");
+                assert(foreground != target.Window, "An interrupted move does not focus its blocked target");
+                assert(mover.CanUndo, "An interrupted move with an uncertain mutation remains undoable");
                 // Read the committed native state while the target is still held.
                 // A second move immediately on resume must not become our baseline.
                 var held = Snapshot.Read(target.Window);

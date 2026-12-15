@@ -177,8 +177,8 @@ namespace TaskbarSelect
                     var status = Controls(movement).OfType<Label>().Where(label =>
                         (label.AccessibleName ?? "").StartsWith("Move to Display ") && (label.AccessibleName ?? "").EndsWith("shortcut status") ||
                         label.AccessibleName == "Close focused window shortcut status" || label.AccessibleName == "Search apps shortcut status").ToArray();
-                    check(status.Length == 6 && status.All(label => label.Height >= TextRenderer.MeasureText(label.Text, label.Font,
-                        new Size(Math.Max(1, label.Width), Int32.MaxValue), TextFormatFlags.WordBreak | TextFormatFlags.NoPadding | TextFormatFlags.NoPrefix).Height && movement.ClientRectangle.Contains(BoundsIn(label, movement))),
+                    check(status.Length == 6 && status.All(label => ShortcutOverviewTests.StatusFits(label) &&
+                        movement.ClientRectangle.Contains(BoundsIn(ShortcutOverviewTests.StatusTarget(label), movement))),
                         "All six registration/display status rows remain legible inside the real minimum-size content at layout scale " + layoutDpi +
                         "; form=" + form.Size + ", client=" + form.ClientSize + ", minimum=" + form.MinimumSize +
                         ", deviceDpi=" + form.DeviceDpi + ", hostMaxTrack=" + SystemInformation.MaxWindowTrackSize +
@@ -216,7 +216,7 @@ namespace TaskbarSelect
                         check(allEditors.Select(button => BoundsIn(button, movement).Height).SequenceEqual(editorBounds.Select(bounds => bounds.Height)) &&
                             status.Select(label => BoundsIn(label, movement).Height).SequenceEqual(statusBounds.Select(bounds => bounds.Height)),
                             "Shortening the viewport preserves every editor and status row's full height");
-                        foreach (Control control in allEditors.Cast<Control>().Concat(status)) {
+                        foreach (Control control in allEditors.Cast<Control>().Concat(status.Select(ShortcutOverviewTests.StatusTarget))) {
                             movementTab.ScrollControlIntoView(control); PerformLayout(movementTab);
                             check(movementTab.ClientRectangle.Contains(BoundsIn(control, movementTab)) &&
                                 movement.ClientRectangle.Contains(BoundsIn(control, movement)),
@@ -224,8 +224,7 @@ namespace TaskbarSelect
                                 (control.AccessibleName ?? control.Text) + ", bounds=" + BoundsIn(control, movementTab) +
                                 ", viewport=" + movementTab.ClientRectangle + ", scroll=" + movementTab.AutoScrollPosition);
                         }
-                        check(status.All(label => label.Height >= TextRenderer.MeasureText(label.Text, label.Font,
-                            new Size(label.Width, Int32.MaxValue), TextFormatFlags.WordBreak | TextFormatFlags.NoPadding | TextFormatFlags.NoPrefix).Height),
+                        check(status.All(ShortcutOverviewTests.StatusFits),
                             "The shorter viewport preserves full registration and display status text without truncating its rows");
                         foreach (string optionName in new[] { "Allow moving fullscreen apps", "Use experimental snapping" }) {
                             var option = Controls(movement).OfType<ToggleSwitch>().Single(control => control.AccessibleName == optionName);

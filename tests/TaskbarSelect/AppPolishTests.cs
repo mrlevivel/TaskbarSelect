@@ -17,6 +17,7 @@ namespace TaskbarSelect
     {
         internal static void Run(Action<bool, string> check)
         {
+            MapLabels(check);
             StartMinimizedPreference(check);
             SettingsAndReachability(check);
             SettingsAndReachability(check, new Size(1022, 718));
@@ -24,7 +25,10 @@ namespace TaskbarSelect
             OwnedControlSemantics(check);
             ThemeRefresh(check);
             EmptyAppsState(check);
+            AppExclusionTests.Run(check);
             ConsolidatedShortcutErrors(check);
+            ShortcutOverviewTests.Run(check);
+            PreferencesPageTests.Run(check);
             StableFrameSamples(check);
             CompressedFrameSamples(check);
             CompactAccentChips(check);
@@ -171,9 +175,12 @@ namespace TaskbarSelect
         {
             using (var image = new Bitmap(control.Width, control.Height)) {
                 control.DrawToBitmap(image, new Rectangle(Point.Empty, control.Size));
-                var pixels = new int[area.Width * area.Height]; int next = 0;
-                for (int y = area.Top; y < area.Bottom; y++)
-                    for (int x = area.Left; x < area.Right; x++) pixels[next++] = image.GetPixel(x, y).ToArgb();
+                var pixels = new int[area.Width * area.Height];
+                var data = image.LockBits(area, System.Drawing.Imaging.ImageLockMode.ReadOnly, image.PixelFormat);
+                try {
+                    for (int row = 0; row < area.Height; row++)
+                        Marshal.Copy(IntPtr.Add(data.Scan0, row * data.Stride), pixels, row * area.Width, area.Width);
+                } finally { image.UnlockBits(data); }
                 return pixels;
             }
         }
@@ -195,12 +202,12 @@ namespace TaskbarSelect
                 foreach (int finish in new[] { 0, 1 }) {
                     page.FinishChoices.SelectedIndex = finish; page.LightingChoices.SelectedIndex = 0; Layout(host);
                     int[] unlitCombined = RenderedArea(page.CombinedPreview, page.CombinedPreview.ClientRectangle);
-                    foreach (int light in new[] { 0, 1, 2, 3 }) {
+                    foreach (int light in Enumerable.Range(0, FocusAppearance.LightingLabels.Length)) {
                         page.LightingChoices.SelectedIndex = light; Layout(host);
                         for (int sample = 0; sample < samples.Length; sample++)
                             check(RenderedArea(samples[sample], samples[sample].PreviewBounds).SequenceEqual(unlitSamples[sample]),
                                 "Frame style samples stay pixel-identical and unlit across finish and lighting selections at layout scale " + dpi + ": " + samples[sample].Text + "/" + FocusAppearance.LightingLabels[light]);
-                        check(page.CombinedPreview.Finish == (FocusFrameFinish)finish && page.CombinedPreview.Lighting == (FocusLightingMode)light &&
+                        check(page.CombinedPreview.Finish == (FocusFrameFinish)finish && page.CombinedPreview.Lighting == FocusAppearance.LightingAt(light) &&
                             !page.CombinedPreview.AnimationRunning,
                             "The combined preview keeps the complete chosen finish and lighting without animating the samples at layout scale " + dpi + ": " + finish + "/" + light);
                         if (!SystemInformation.HighContrast && light != 0)
@@ -219,7 +226,7 @@ namespace TaskbarSelect
                     "Turning the frame off retains both selected values while disabling their controls at layout scale " + dpi);
                 page.FocusFrame.Checked = true;
                 check(page.FinishChoices.Enabled && page.LightingChoices.Enabled && page.CombinedPreview.Finish == (FocusFrameFinish)selectedFinish &&
-                    page.CombinedPreview.Lighting == (FocusLightingMode)selectedLight && !host.Visible,
+                    page.CombinedPreview.Lighting == FocusAppearance.LightingAt(selectedLight) && !host.Visible,
                     "Turning the frame back on restores the complete preview without showing an owned window at layout scale " + dpi);
             }
             check(Ui.Accent == accentBefore && SameBytes(bytesBefore, SettingsBytes()),
@@ -227,89 +234,82 @@ namespace TaskbarSelect
         }
         static void CompressedFrameSamples(Action<bool, string> check)
         {
-            byte[] bytesBefore = SettingsBytes(); Color accentBefore = Ui.Accent;
-            FieldInfo imageField = typeof(AppearancePreviewScene).GetField("image", BindingFlags.Instance | BindingFlags.NonPublic);
-            FieldInfo frameField = typeof(AppearancePreviewScene).GetField("frame", BindingFlags.Instance | BindingFlags.NonPublic);
-            FieldInfo boundsField = typeof(AppearancePreviewScene).GetField("imageBounds", BindingFlags.Instance | BindingFlags.NonPublic);
-            foreach (int dpi in new[] { 96, 192, 288, 384 }) foreach (int finish in new[] { 0, 1 }) foreach (int lighting in new[] { 0, 1, 2, 3 }) {
-                var band = new Rectangle(0, 0, 170 * dpi / 96, 24 * dpi / 96);
-                using (var scene = new AppearancePreviewScene())
-                using (var canvas = new Bitmap(band.Width, band.Height))
-                using (Graphics graphics = Graphics.FromImage(canvas)) {
-                    scene.Draw(graphics, band, FocusIndicatorMode.InsetEdge, (FocusLightingMode)lighting, "Forest Green", dpi, false, finish);
-                    var image = (Bitmap)imageField.GetValue(scene);
-                    var frame = (Rectangle)frameField.GetValue(scene);
-                    var bounds = (Rectangle)boundsField.GetValue(scene);
-                    string choice = dpi + "/finish " + finish + "/lighting " + lighting;
-                    check(image != null && image.Width > 0 && image.Height > 0 && bounds.Size == image.Size,
-                        "A compressed 24 DIP sample retains its enabled frame image at every supported sample scale: " + choice);
-                    check(band.Contains(frame) && band.Contains(bounds) && frame.Height > 2 * (finish == 1 ? dpi / 96 : 2 * dpi / 96),
-                        "The complete compressed frame and clipped render bounds fit inside the decorative sample band: " + choice +
-                        "; frame=" + frame + ", image=" + bounds + ", band=" + band);
-                    int x = frame.Left + frame.Width / 2 - bounds.Left, y = frame.Top - bounds.Top;
-                    check(x >= 0 && y >= 0 && x < image.Width && y < image.Height && image.GetPixel(x, y).A > 0,
-                        "The compressed sample has a visible core stroke rather than only an empty cached image: " + choice);
+            byte[] before = SettingsBytes(); Color old = Ui.Accent;
+            MethodInfo activate = typeof(AppearancePreview).GetMethod("OnClick", BindingFlags.Instance | BindingFlags.NonPublic);
+            foreach (int dpi in new[] { 96, 144, 192, 288, 384 })
+            using (var form = new Form { AutoScaleMode = AutoScaleMode.None })
+            using (var font = new Font("Segoe UI", 10 * dpi / 96f)) {
+                var sample = new AppearancePreview { Size = new Size(270, 180) };
+                form.Controls.Add(sample); Realize(form);
+                float scale = dpi / (float)form.DeviceDpi;
+                if (scale != 1) form.Scale(new SizeF(scale, scale));
+                form.Font = font; Layout(form);
+                Rectangle a = sample.WindowBounds(true), b = sample.WindowBounds(false);
+                check(sample.ClientRectangle.Contains(a) && sample.ClientRectangle.Contains(b) && a.IntersectsWith(b) &&
+                    !a.Contains(b) && !b.Contains(a) && sample.TabStop,
+                    "Both overlapping sample windows expose an independent click target at " + dpi);
+                foreach (int finish in new[] { 0, 1 }) foreach (FocusLightingMode mode in Enum.GetValues(typeof(FocusLightingMode))) {
+                    sample.SetPreview(FocusIndicatorMode.InsetEdge, mode, "Forest Green", finish);
+                    bool notes = sample.NotesActive;
+                    int[] first = RenderedArea(sample, sample.ClientRectangle);
+                    activate.Invoke(sample, new object[] { EventArgs.Empty });
+                    check(notes != sample.NotesActive && sample.AccessibleDescription.Contains(sample.NotesActive ? "Notes" : "Projects") &&
+                        !first.SequenceEqual(RenderedArea(sample, sample.ClientRectangle)) && !sample.AnimationRunning,
+                        "The hidden preview can switch sample windows without arming a timer at " + dpi + "/" + finish + "/" + mode);
+                }
+                var caches = new[] { "desktop", "pixels", "renderer" }.Select(name =>
+                    typeof(AppearancePreview).GetField(name, BindingFlags.Instance | BindingFlags.NonPublic)).ToArray();
+                bool last = sample.NotesActive;
+                check(caches[0].GetValue(sample) != null && caches[1].GetValue(sample) != null,
+                    "The resting preview has painted its scene and outline at " + dpi);
+                sample.SuspendPreview(); sample.SuspendPreview();
+                check(caches.All(field => field.GetValue(sample) == null) && !sample.AnimationRunning && last == sample.NotesActive,
+                    "Suspending a resting preview drops its drawing resources without changing the sample window at " + dpi);
+                sample.Height = 93 * dpi / 96;
+                a = sample.WindowBounds(true); b = sample.WindowBounds(false);
+                check(!a.IntersectsWith(b) && sample.ClientRectangle.Contains(a) && sample.ClientRectangle.Contains(b) &&
+                    RenderedArea(sample, sample.ClientRectangle).Length > 0 && caches[1].GetValue(sample) != null,
+                    "A short viewport can rebuild both side-by-side samples at " + dpi);
+                Rectangle active = sample.WindowBounds(sample.NotesActive);
+                var right = new Rectangle(active.Right - 2, active.Top + active.Height / 2 - 3, 2, 6);
+                var bottom = new Rectangle(active.Left + active.Width / 2 - 3, active.Bottom - 2, 6, 2);
+                sample.SetPreview(FocusIndicatorMode.Off, FocusLightingMode.None, "Forest Green");
+                int[] noRight = RenderedArea(sample, right), noBottom = RenderedArea(sample, bottom);
+                foreach (var mode in new[] { FocusLightingMode.None, FocusLightingMode.Settle, FocusLightingMode.Corners }) {
+                    sample.SetPreview(FocusIndicatorMode.InsetEdge, mode, "Forest Green", 1);
+                    check(!noRight.SequenceEqual(RenderedArea(sample, right)) && !noBottom.SequenceEqual(RenderedArea(sample, bottom)),
+                        "The outline reaches the right and bottom edge even if the paint DC uses a different DPI " + dpi + "/" + mode);
                 }
             }
-            check(Ui.Accent == accentBefore && SameBytes(bytesBefore, SettingsBytes()),
-                "Compressed high-DPI sample rendering leaves the live palette and profile bytes unchanged");
+            check(old == Ui.Accent && SameBytes(before, SettingsBytes()), "Switching sample windows leaves the profile and accent unchanged");
         }
         static void CompactAccentChips(Action<bool, string> check)
         {
-            byte[] bytesBefore = SettingsBytes(); Color accentBefore = Ui.Accent;
-            foreach (int dpi in new[] { 96, 144, 192 }) foreach (int fontPoints in new[] { 10, 14 }) {
-                    using (var form = new Form { ClientSize = new Size(1000, 700) })
-                    using (var font = new Font("Segoe UI", fontPoints * dpi / 96f)) {
-                        string[] names = FocusAppearance.Presets;
-                        var colors = new AppearanceChoiceGrid(names, names.Select(name => name + " accent").ToArray(), AppearanceChoiceKind.Accent, 6);
-                        form.Controls.Add(colors);
-                        Realize(form); Layout(form);
-                        float scale = dpi / (float)form.DeviceDpi; form.AutoScaleMode = AutoScaleMode.None;
-                        if (scale != 1) form.Scale(new SizeF(scale, scale));
-                        form.Font = font;
-                        colors.SelectedIndex = Array.IndexOf(names, "Forest Green");
-                        double logicalScale = dpi / 96.0;
-                        int largestFamily = FocusAppearance.AccentFamilyLabels.Max(family => FocusAppearance.AccentFamilyPresets(family).Length);
-                        int previousRowCount = 0;
-                        foreach (int width in new[] { 650, 800, 960 }) {
-                            int physicalWidth = (int)Math.Ceiling(width * logicalScale);
-                            colors.Size = colors.GetPreferredSize(new Size(physicalWidth, 0));
-                            Layout(form);
-                            AppearanceChoiceCard[] cards = colors.Cards;
-                            int rowCount = cards.GroupBy(card => card.Top).Max(row => row.Count());
-                            check(cards.Length == FocusAppearance.Presets.Length && colors.ClientSize.Width > 0 &&
-                                colors.ClientRectangle.Contains(new Rectangle(Point.Empty, colors.GetPreferredSize(colors.ClientSize))) &&
-                                rowCount <= 6 && rowCount >= previousRowCount,
-                                "Natural color chips reflow within the supported page width without stretching or exceeding six choices per row: " + dpi + "/font " + fontPoints + "/width " + width);
-                            if (fontPoints == 10)
-                                check(rowCount >= Math.Min(largestFamily, width == 650 ? 5 : 6),
-                                    "Compact color choices fill the available family row at supported narrow/default/wide grid widths: " + dpi + "/width " + width + "/choices per row " + rowCount);
-                            previousRowCount = rowCount;
-                            foreach (AppearanceChoiceCard card in cards) {
-                                Rectangle title = card.TitleBounds, swatch = card.PreviewBounds, radio = card.RadioBounds;
-                                Size text;
-                                using (var titleFont = new Font(card.Font, FontStyle.Bold))
-                                    text = TextRenderer.MeasureText(card.Text, titleFont, new Size(Math.Max(1, title.Width), Int32.MaxValue),
-                                        TextFormatFlags.WordBreak | TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding);
-                                int rowTitleHeight = cards.Where(other => other.Top == card.Top).Max(other => other.TitleBounds.Height);
-                                int heightLimit = Math.Max((int)Math.Ceiling(64 * logicalScale), rowTitleHeight + (int)Math.Ceiling(24 * logicalScale));
-                                check(card.Width <= Math.Ceiling(180 * logicalScale) && card.Width <= card.MaximumAccentWidth && card.Height <= heightLimit &&
-                                    swatch.Width == swatch.Height && swatch.Width <= Math.Ceiling(32 * logicalScale) &&
-                                    card.ClientRectangle.Contains(swatch) && card.ClientRectangle.Contains(title) && card.ClientRectangle.Contains(radio) &&
-                                    swatch.Right <= title.Left && title.Right <= radio.Left &&
-                                    !swatch.IntersectsWith(title) && !swatch.IntersectsWith(radio) && !title.IntersectsWith(radio) &&
-                                    title.Width >= text.Width && title.Height >= text.Height && card.DescriptionBounds.IsEmpty &&
-                                    colors.ClientRectangle.Contains(card.Bounds) && cards.Where(other => other != card).All(other => !other.Bounds.IntersectsWith(card.Bounds)),
-                                    "Each compact color chip keeps its full name, square swatch and radio separate at supported widths and larger fonts: " + card.Text + "/" + dpi +
-                                    "/font " + fontPoints + "/width " + width + "; bounds=" + card.Bounds + "; text=" + title + "/" + text + "; swatch=" + swatch + "; radio=" + radio);
-                            }
-                            check(colors.Cards.Count(card => card.Checked) == 1 && colors.SelectedItem == "Forest Green" &&
-                                colors.DisplayOrder.Select(card => card.PresetName).SequenceEqual(FocusAppearance.AccentFamilyLabels.SelectMany(FocusAppearance.AccentFamilyPresets)),
-                                "Resizing and enlarging fonts preserve one selected color and organized native reading order: " + dpi + "/font " + fontPoints + "/width " + width);
-                        }
-                        check(!form.Visible && SameBytes(bytesBefore, SettingsBytes()) && Ui.Accent == accentBefore,
-                            "Standalone compact color layout checks keep owned windows hidden and preserve profile bytes and the live palette: " + dpi + "/font " + fontPoints);
-                    }
+            foreach (int dpi in new[] { 96, 144, 192 })
+            using (var form = new Form { AutoScaleMode = AutoScaleMode.None })
+            using (var font = new Font("Segoe UI", 12 * dpi / 96f)) {
+                string[] names = FocusAppearance.Presets;
+                var colors = new AppearanceChoiceGrid(names, names.Select(name => name + " accent").ToArray(), AppearanceChoiceKind.Accent);
+                form.Controls.Add(colors); Realize(form);
+                float scale = dpi / (float)form.DeviceDpi;
+                if (scale != 1) form.Scale(new SizeF(scale, scale));
+                form.Font = font; colors.SelectedIndex = Array.IndexOf(names, "Forest Green");
+                int previous = Int32.MaxValue;
+                foreach (int width in new[] { 380, 600, 800, 960 }) {
+                    int physical = (int)Math.Ceiling(width * dpi / 96.0);
+                    colors.Size = new Size(physical, colors.GetPreferredSize(new Size(physical, 0)).Height);
+                    Layout(form);
+                    var cards = colors.DisplayOrder;
+                    int rows = cards.Select(c => c.Top).Distinct().Count();
+                    check(rows <= previous && (width < 800 || rows == 1) &&
+                        cards.Length == 17 && cards.Single(c => c.Checked).PresetName == "Forest Green",
+                        "All accent colors keep the selected value as the row wraps at " + width + "/" + dpi);
+                    previous = rows;
+                    check(cards.All(c => c.PreviewBounds.Width == c.PreviewBounds.Height && c.PreviewBounds.Width >= 18 * dpi / 96 &&
+                        colors.ClientRectangle.Contains(c.Bounds) && c.ClientRectangle.Contains(c.PreviewBounds) &&
+                        cards.All(other => other == c || !c.Bounds.IntersectsWith(other.Bounds))),
+                        "Compact accent swatches have separate, fully visible targets at " + width + "/" + dpi);
+                }
             }
         }
         static Controller Fixture()
@@ -345,7 +345,7 @@ namespace TaskbarSelect
         static Control[] ReachableActions(TabPage page)
         {
             return Descendants(page).Where(control =>
-                control is TextBox || control is ComboBox || control is NumericUpDown || control is ToggleSwitch || control is RadioButton ||
+                control is TextBox || control is ComboBox || control is NumericUpDown || control is SensitivitySlider || control is ToggleSwitch || control is RadioButton ||
                 control is Button && !(control.Tag is Display)).ToArray();
         }
         static void SettingsAndReachability(Action<bool, string> check, Size? ownedMinimum = null)
@@ -411,16 +411,16 @@ namespace TaskbarSelect
                             "Visual appearance choices preserve the existing sizing, enabled muted Focus frame, Energy flow and accent values at layout scale " + dpi);
                         check(appearance.Parent is TabPage && appearance.Parent.Text == "Appearance" &&
                             !Descendants(settingsPage).OfType<AppearanceChoiceGrid>().Any() &&
-                            typeof(CheckBox).IsAssignableFrom(appearance.FocusFrame.GetType()) && appearance.FocusFrame.Text == "Focus frame" &&
-                            appearance.FinishChoices.Cards.Length == 2 && appearance.LightingChoices.Cards.Length == 4 && appearance.AccentChoices.Cards.Length == FocusAppearance.Presets.Length &&
-                            appearance.AccentChoices.FamilyHeadings.Select(heading => heading.Text).SequenceEqual(FocusAppearance.AccentFamilyLabels) &&
+                            typeof(CheckBox).IsAssignableFrom(appearance.FocusFrame.GetType()) && appearance.FocusFrame.AccessibleName == "Focus frame" && appearance.FocusFrame.Text == "On" &&
+                            appearance.FinishChoices.Cards.Length == 2 && appearance.LightingChoices.Cards.Length == 6 && appearance.AccentChoices.Cards.Length == FocusAppearance.Presets.Length &&
+                            appearance.AccentChoices.Cards.All(card => card.AccessibleDescription.Contains(FocusAppearance.AccentFamily(card.PresetName))) &&
                             appearance.AccentChoices.DisplayOrder.Select(card => card.PresetName).SequenceEqual(FocusAppearance.AccentFamilyLabels.SelectMany(FocusAppearance.AccentFamilyPresets)) &&
-                            Descendants(appearance).OfType<RadioButton>().Count() == 6 + FocusAppearance.Presets.Length,
+                            Descendants(appearance).OfType<RadioButton>().Count() == 8 + FocusAppearance.Presets.Length,
                             "One native Focus frame toggle and every frame style, lighting and accent option are exposed in the dedicated Appearance section at layout scale " + dpi);
                         check(appearance.FinishChoices.Parent == appearance.FocusFrame.Parent && appearance.FinishChoices.Parent is SettingsCard &&
                             appearance.FinishChoices.Top >= appearance.FocusFrame.Bottom && appearance.FinishChoices.AccessibleName == "Frame style" &&
                             appearance.FinishChoices.AccessibleRole == AccessibleRole.Grouping && appearance.FinishChoices.TabIndex > appearance.FocusFrame.TabIndex &&
-                            Descendants(appearance).OfType<SettingsCard>().Count() == 4 &&
+                            Descendants(appearance).OfType<SettingsCard>().Count() == 2 &&
                             appearance.FinishChoices.Cards.All(card => card.Kind == AppearanceChoiceKind.Finish && card.AccessibleRole == AccessibleRole.RadioButton &&
                                 !String.IsNullOrWhiteSpace(card.AccessibleName) && !String.IsNullOrWhiteSpace(card.AccessibleDescription)),
                             "Frame styles form their own accessible keyboard group beneath the switch within the existing Focus frame card at layout scale " + dpi);
@@ -438,11 +438,12 @@ namespace TaskbarSelect
                             }
                             if (page.AutoScroll) page.AutoScrollPosition = Point.Empty;
                         }
-                        var appList = Descendants(form).OfType<ListView>().Single();
-                        check(appList.Items.Count == 1 && appList.Items[0].Text == "Owned polish app" &&
-                            (string)appList.Items[0].Tag == "exe:owned-polish-app" && appList.FullRowSelect && !appList.MultiSelect &&
-                            appList.AccessibleName == "Excluded applications" && !String.IsNullOrWhiteSpace(appList.AccessibleDescription),
-                            "The Apps section preserves the stored exclusion and native selection semantics at layout scale " + dpi);
+                        var apps = Descendants(form).OfType<AppsPage>().Single();
+                        var row = apps.Rows.Controls.OfType<AppSwitch>().Single();
+                        check(row.Checked && row.Text == "Owned polish app" && row.App.Key == "exe:owned-polish-app" &&
+                            row.TabStop && row.AccessibleRole == AccessibleRole.CheckButton && !String.IsNullOrWhiteSpace(row.AccessibleDescription) &&
+                            apps.Search.Input.AccessibleName == "Search installed apps" && !apps.Reading,
+                            "The Apps section preserves saved exclusions as keyboard switches without enumerating windows on a hidden form at layout scale " + dpi);
                         var editors = Descendants(form).OfType<Button>().Where(button => (button.AccessibleName ?? "").StartsWith("Change ")).ToArray();
                         TabPage shortcutPage = tabs.TabPages.Cast<TabPage>().Single(page => page.Text == "Shortcuts");
                         var shortcutEditors = Descendants(shortcutPage).OfType<Button>().Where(button => (button.AccessibleName ?? "").StartsWith("Change ")).ToArray();
@@ -505,16 +506,31 @@ namespace TaskbarSelect
                     }
                     if (page.Text == "Shortcuts")
                         foreach (Label status in Descendants(page).OfType<Label>().Where(label => (label.AccessibleName ?? "").EndsWith("shortcut status"))) {
-                            page.ScrollControlIntoView(status); Layout(page);
-                            Size text = TextRenderer.MeasureText(status.Text, status.Font, new Size(Math.Max(1, status.Width), Int32.MaxValue),
-                                TextFormatFlags.WordBreak | TextFormatFlags.NoPadding | TextFormatFlags.NoPrefix);
-                            check(status.Height >= text.Height && page.ClientRectangle.Contains(BoundsIn(status, page)),
-                                "The shorter consolidated Shortcuts viewport reveals complete status text at layout scale " + dpi + ": " + status.AccessibleName);
+                            Control target = ShortcutOverviewTests.StatusTarget(status);
+                            page.ScrollControlIntoView(target); Layout(page);
+                            check(ShortcutOverviewTests.StatusFits(status) && page.ClientRectangle.Contains(BoundsIn(target, page)),
+                                "The shorter Shortcuts viewport reveals the binding or its full warning at layout scale " + dpi + ": " + status.AccessibleName);
                         }
                     page.AutoScrollPosition = Point.Empty;
                 }
             } finally {
                 tabs.MaximumSize = previousMaximum; tabs.Size = previousSize; tabs.Dock = previousDock; Layout(form);
+            }
+        }
+        static void MapLabels(Action<bool, string> check)
+        {
+            foreach (int dpi in new[] { 96, 144, 192 }) {
+                int line = 16 * dpi / 96;
+                foreach (int height in new[] { 25, 34, 42, 60, 110 })
+                foreach (bool noBar in new[] { false, true }) {
+                    var size = new Size(110 * dpi / 96, height * dpi / 96);
+                    Rectangle number, label;
+                    DisplayMap.TileTextBounds(size, dpi, noBar, line, new Size(52 * dpi / 96, line), out number, out label);
+                    int bottom = noBar ? size.Height : DisplayMap.StatusBarBounds(size, dpi).Top;
+                    check(number.Height == line && number.Top >= 0 && number.Bottom <= bottom &&
+                        (label.IsEmpty ? height < 60 : label.Top >= number.Bottom && label.Bottom <= bottom && label.Height == line),
+                        "Map numbers and captions reserve complete lines above the taskbar at " + height + " / " + dpi);
+                }
             }
         }
         static void MapSelection(SettingsForm form, TabControl tabs, Controller controller, int dpi, Action<bool, string> check)
@@ -528,10 +544,23 @@ namespace TaskbarSelect
             Button upper = tiles.Single(tile => ((Display)tile.Tag).Device == @"\\.\DISPLAY1");
             typeof(Button).GetMethod("OnClick", BindingFlags.Instance | BindingFlags.NonPublic).Invoke(upper, new object[] { EventArgs.Empty });
             var nickname = Descendants(form).OfType<TextBox>().Single(input => input.AccessibleName == "Nickname");
-            var taskbar = Descendants(form).OfType<ToggleSwitch>().Single(input => input.AccessibleName == "Show taskbar");
-            var ghost = Descendants(form).OfType<ToggleSwitch>().Single(input => input.AccessibleName == "Ghost Bar");
-            check(map.Selected == controller.Displays[0] && nickname.Text == "Owned upper display" && !taskbar.Checked && taskbar.Enabled && ghost.Checked && ghost.Enabled,
+            var choices = Descendants(form).OfType<TaskbarChoice>().ToArray();
+            var sizing = Descendants(tabs.SelectedTab).OfType<ComboBox>().Single();
+            check(sizing.Parent.Parent.ClientRectangle.Contains(sizing.Parent.Bounds) && sizing.Parent.ClientRectangle.Contains(sizing.Bounds),
+                "The entire window sizing field is visible within its row at layout scale " + dpi);
+            check(map.Selected == controller.Displays[0] && nickname.Text == "Owned upper display" && choices.Length == 3 &&
+                choices.All(c => c.Enabled && !String.IsNullOrWhiteSpace(c.AccessibleDescription)) &&
+                choices.Single(c => c.Checked).Mode == SetupBar.Ghost,
                 "Selecting an upper-monitor tile shows its retained nickname, hidden taskbar and enabled Ghost Bar without editing them at layout scale " + dpi);
+            var main = tiles.Single(tile => ((Display)tile.Tag).Primary);
+            typeof(Button).GetMethod("OnClick", BindingFlags.Instance | BindingFlags.NonPublic).Invoke(main, new object[] { EventArgs.Empty });
+            check(choices.All(c => !c.Enabled) && choices.Single(c => c.Checked).Mode == SetupBar.Windows,
+                "The main monitor always shows the locked Windows taskbar choice at layout scale " + dpi);
+            var side = tiles.Single(tile => ((Display)tile.Tag) == controller.Displays[2]);
+            typeof(Button).GetMethod("OnClick", BindingFlags.Instance | BindingFlags.NonPublic).Invoke(side, new object[] { EventArgs.Empty });
+            check(choices.All(c => c.Enabled) && choices.Single(c => c.Checked).Mode == SetupBar.Windows && nickname.Text == "",
+                "Selection does not carry another display's taskbar choice or nickname across the map at layout scale " + dpi);
+            typeof(Button).GetMethod("OnClick", BindingFlags.Instance | BindingFlags.NonPublic).Invoke(upper, new object[] { EventArgs.Empty });
         }
         [DllImport("user32.dll", CharSet = CharSet.Unicode)]
         static extern IntPtr SendMessage(IntPtr window, int message, IntPtr wParam, IntPtr lParam);
@@ -644,17 +673,14 @@ namespace TaskbarSelect
                     using (var form = new SettingsForm(controller)) {
                         TabControl tabs = Descendants(form).OfType<TabControl>().Single();
                         TabPage apps = tabs.TabPages.Cast<TabPage>().Single(page => page.Text == "Apps");
-                        // Keep Apps unselected and the entire form hidden. Its
-                        // empty-state z-order must already be correct when opened.
                         Realize(form); Layout(form);
-                        Control message = Descendants(apps).Single(control => control.AccessibleName == "No app exclusions");
-                        ListView list = Descendants(apps).OfType<ListView>().Single();
+                        var appPanel = Descendants(apps).OfType<AppsPage>().Single();
+                        var message = appPanel.Empty;
                         bool locallyVisible = (WindowLong(message.Handle, -16).ToInt64() & 0x10000000L) != 0;
-                        check(list.Items.Count == (empty ? 0 : 1) && locallyVisible == empty &&
-                            (!empty || message.Parent.Controls.GetChildIndex(message) < message.Parent.Controls.GetChildIndex(list)),
-                            "The Apps empty-state is shown in front only when there are no exclusions, even before its hidden page opens: " + empty);
-                        check(message.Text.IndexOf("Add an exclusion", StringComparison.Ordinal) >= 0 && !message.TabStop && !message.AutoSize,
-                            "The Apps empty-state explains how to add an exception without taking keyboard focus");
+                        check(appPanel.Rows.Controls.Count == (empty ? 0 : 1) && locallyVisible == empty && !appPanel.Reading,
+                            "A hidden Apps page shows either saved switches or the empty message without starting discovery: " + empty);
+                        check(message.Text.Contains("Search for an installed app") && !message.TabStop && !message.AutoSize,
+                            "The empty-state explains how to exclude a closed app without taking keyboard focus");
                         check(!form.Visible && FocusAppearanceSettingsTests.SameJson(Serialize(controller.Settings), before) && controller.Revision == 0 && controller.History.Peek == null && SameBytes(bytesBefore, SettingsBytes()),
                             "Rendering either Apps empty-state does not show a window or rewrite the exclusion profile");
                     }

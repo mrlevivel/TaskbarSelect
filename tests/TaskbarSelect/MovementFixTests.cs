@@ -191,8 +191,15 @@ namespace TaskbarSelect
                 check(mover.MoveFromTaskbar(window.Handle, target.Handle) && heldDuringPosition && requests == 1 && focuses == 0 &&
                     Native.MonitorFromWindow(window.Handle, 2) == target.Handle && !mover.HoldFocusForTaskbarMove(window.Handle),
                     "A normal taskbar handoff holds the frame for one native position and skips reactivating the already focused window");
-                mover.MoveApi.Position = countPosition;
                 check(mover.Undo() && !mover.CanUndo, "The taskbar focus handoff preserves Undo");
+                heldDuringPosition = false;
+                mover.Enabled = false;
+                check(mover.MoveToMonitor(window.Handle, target.Handle) && heldDuringPosition &&
+                    !mover.HoldFocusForTaskbarMove(window.Handle),
+                    "A move outside the Windows taskbar path delays focus decoration only until it lands");
+                mover.MoveApi.Position = countPosition;
+                mover.Enabled = true;
+                check(mover.Undo() && !mover.CanUndo, "The independent move preserves one Undo entry");
                 simulatedForeground = IntPtr.Zero;
                 requests = focuses = 0;
                 check(mover.MoveFromTaskbar(window.Handle, target.Handle) && requests == 1 && focuses == 1,

@@ -159,7 +159,7 @@ namespace TaskbarSelect
             }
             source = candidate;
             reader.HandoffPreviewWindow = candidate.Handle;
-            Trace("show", candidate.Handle, peek.PreviewFrameHandle, ShelfPeek.ComplementaryBorder(settings.AccentPreset));
+            Trace("show", candidate.Handle, peek.PreviewFrameHandle, FocusAppearance.Hover(settings.AccentPreset, FocusIndicatorNative.Dark()));
         }
 
         void PreparePendingFocus()
@@ -182,7 +182,7 @@ namespace TaskbarSelect
             handoff = request;
             dismissedHover = hover;
             handoffStarted = now;
-            Trace("handoff", request.Window, peek.PreviewFrameHandle, ShelfPeek.ComplementaryBorder(settings.AccentPreset));
+            Trace("handoff", request.Window, peek.PreviewFrameHandle, FocusAppearance.Hover(settings.AccentPreset, FocusIndicatorNative.Dark()));
         }
 
         void UpdateHandoff(IntPtr foreground, long now, Settings settings)

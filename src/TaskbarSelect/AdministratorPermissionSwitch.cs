@@ -11,6 +11,7 @@ namespace TaskbarSelect
             bool Active { get; }
             bool Enabling { get; }
             bool Uncertain { get; }
+            bool ApprovalCancelled { get; }
             bool SavedApproval { get; }
             bool Remembered { get; }
             string Error { get; }
@@ -53,7 +54,8 @@ namespace TaskbarSelect
                 if (!Busy && !incomplete && !offRequested && !backend.Active && !backend.Enabling &&
                     (backend.Remembered || approvalMayRemain) && !String.IsNullOrEmpty(backend.Error))
                     return "Support disconnected. Saved approval is retained.\n" + backend.Error + "\n" + Explanation;
-                return String.IsNullOrEmpty(notice) ? Explanation : notice + "\n" + Explanation;
+                if (String.IsNullOrEmpty(notice)) return Explanation;
+                return backend.ApprovalCancelled ? notice : notice + "\n" + Explanation;
             }
         }
 
@@ -144,8 +146,14 @@ namespace TaskbarSelect
                     // before reverting an On attempt to an unchecked switch.
                     try { ObserveApproval(); } catch { }
                     incomplete = offRequested || !stopped || backend.Uncertain || approvalMayRemain || backend.Remembered;
-                    notice = (offRequested ? "Turning off was not completed. Try switching off again." : "Approval was cancelled or support could not start. Try switching on again.") +
-                        (String.IsNullOrEmpty(backend.Error) ? "" : " " + backend.Error);
+                    if (backend.ApprovalCancelled && stopped && !backend.Uncertain) {
+                        notice = "Windows approval was cancelled or timed out.\n" +
+                            (offRequested ? "Try switching off again to remove saved approval." :
+                             incomplete ? "Switch off to check for saved approval." : "Turn the switch on to try again.");
+                    } else {
+                        notice = (offRequested ? "Turning off was not completed. Try switching off again." : "Administrator support could not start. Try switching on again.") +
+                            (String.IsNullOrEmpty(backend.Error) ? "" : " " + backend.Error);
+                    }
                     phase = Phase.Idle;
                     return;
                 }

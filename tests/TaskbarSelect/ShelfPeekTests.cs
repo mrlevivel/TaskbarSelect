@@ -55,11 +55,11 @@ namespace TaskbarSelect
 
         static void CheckPreviewFrame(Action<bool, string> assert, Rectangle bounds, Rectangle monitor)
         {
-            Color teal = ShelfPeek.ComplementaryBorder("Teal");
+            Color teal = FocusAppearance.Hover("Teal", true);
             assert(teal.ToArgb() == Color.FromArgb(0xDD, 0x5C, 0x82).ToArgb() &&
-                ShelfPeek.ComplementaryBorder("Original").ToArgb() == teal.ToArgb() &&
-                ShelfPeek.ComplementaryBorder("unknown").ToArgb() == teal.ToArgb() &&
-                ShelfPeek.ComplementaryBorder("Coral").ToArgb() == Color.FromArgb(0x80, 0xE1, 0xF1).ToArgb(),
+                FocusAppearance.Hover("Original", true).ToArgb() == teal.ToArgb() &&
+                FocusAppearance.Hover("unknown", true).ToArgb() == teal.ToArgb() &&
+                FocusAppearance.Hover("Coral", true).ToArgb() == Color.FromArgb(0x80, 0xE1, 0xF1).ToArgb(),
                 "Peek borders use the opposite hue of the configured accent, including the Teal alias and default fallback");
 
             var target = new FocusIndicatorTarget { Frame = bounds, Monitors = new[] { monitor }, Dpi = 96 };
@@ -89,6 +89,17 @@ namespace TaskbarSelect
                 visual.GlowWidth == 0 && visual.GlowColor.IsEmpty,
                 "Disabling decorative lighting retains the selected frame finish without a halo");
 
+            foreach (FocusLightingMode light in Enum.GetValues(typeof(FocusLightingMode))) {
+                settings.FocusIndicatorLighting = (int)light;
+                foreach (var finish in new[] { FocusFrameFinish.MutedEdge, FocusFrameFinish.AccentOutline }) {
+                    settings.FocusIndicatorFinish = (int)finish;
+                    var peek = ShelfPeek.CreatePreviewFrame(target, settings, true, true);
+                    var live = FocusIndicatorVisual.Create(target, FocusIndicatorMode.InsetEdge, "Teal", true, false, (int)light, (int)finish);
+                    assert(peek != null && peek.SameShape(live) && peek.Lighting == live.Lighting && peek.Finish == finish &&
+                        peek.AccentColor.ToArgb() == teal.ToArgb() && live.AccentColor.ToArgb() != peek.AccentColor.ToArgb(),
+                        "A complementary preview can recolor in place for " + light + "/" + finish);
+                }
+            }
             var legacy = new Settings { AccentPreset = "Teal", FocusIndicatorStyle = (int)FocusIndicatorMode.MutedFrame, FocusIndicatorGlow = true };
             visual = ShelfPeek.CreatePreviewFrame(target, legacy, false, true);
             assert(visual != null && visual.Finish == FocusFrameFinish.MutedEdge && visual.Lighting == FocusLightingMode.SubtleGlow &&

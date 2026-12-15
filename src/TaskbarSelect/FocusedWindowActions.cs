@@ -199,6 +199,9 @@ namespace TaskbarSelect
 
     internal static class FocusedWindowNative
     {
+        const int InvalidData = 13;
+        static readonly NativeProcessIdentity.ProcessImageQuery<IntPtr> queryProcessImage = QueryProcessImage;
+
         [StructLayout(LayoutKind.Sequential)] struct FileTime { internal uint Low, High; }
         [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
         [DllImport("user32.dll")] static extern IntPtr GetAncestor(IntPtr window, uint flags);
@@ -234,10 +237,7 @@ namespace TaskbarSelect
                 if (includeProcessImage && result.Error == 0) {
                     // Query the same retained process handle as the raw FILETIME;
                     // never combine a cached PID's image with another lifetime.
-                    var image = new StringBuilder(32768); int length = image.Capacity;
-                    if (!QueryFullProcessImageName(process, 0, image, ref length) || length <= 0 || length >= image.Capacity || image.Length != length) {
-                        result.Error = Marshal.GetLastWin32Error(); if (result.Error == 0) result.Error = 13;
-                    } else result.ProcessImage = image.ToString();
+                    result.ProcessImage = NativeProcessIdentity.ReadProcessImage(process, queryProcessImage, out result.Error);
                 }
             } finally { CloseHandle(process); }
             var monitor = new Native.MonitorInfo { Size = Marshal.SizeOf(typeof(Native.MonitorInfo)) };
@@ -245,6 +245,12 @@ namespace TaskbarSelect
             uint latestProcess;
             if (!Native.IsWindow(window) || Native.GetWindowThreadProcessId(window, out latestProcess) != result.Thread || latestProcess != result.Process) return null;
             return result;
+        }
+        static int QueryProcessImage(IntPtr process, StringBuilder image, ref int length)
+        {
+            if (QueryFullProcessImageName(process, 0, image, ref length)) return 0;
+            int error = Marshal.GetLastWin32Error();
+            return error == 0 ? InvalidData : error;
         }
         internal static FocusedClosePostResult PostClose(IntPtr window)
         {

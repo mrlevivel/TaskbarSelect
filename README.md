@@ -1,81 +1,102 @@
 # Taskbar Select
 
-**Bring windows to the screen you're using.**
+**Find a window on another monitor and bring it here with one click.**
 
-Choose which monitors show a Windows taskbar, move windows by clicking their taskbar icons on another screen, and use **Ghost Bar** where the taskbar is hidden.
+I use four monitors. When I lose track of a folder, I hover over its thumbnail on my taskbar to see where it is. I can right-click to focus it there or left-click to bring it to me.
 
-**Beta 22 · Windows 11 x64 · Unsigned downloads**
+[**Download Setup (recommended)**](https://github.com/mrlevivel/TaskbarSelect/releases/download/v1.0.0-beta.23/TaskbarSelect-1.0.0-beta.23-Setup.exe) · [Portable ZIP](https://github.com/mrlevivel/TaskbarSelect/releases/download/v1.0.0-beta.23/TaskbarSelect-1.0.0-beta.23-portable.zip) · [Checksums & release notes](https://github.com/mrlevivel/TaskbarSelect/releases/tag/v1.0.0-beta.23) · [User guide](docs/USER_GUIDE.md)
 
-[Download Setup](https://github.com/mrlevivel/TaskbarSelect/releases/download/v1.0.0-beta.22/TaskbarSelect-1.0.0-beta.22-Setup.exe) · [Releases and checksums](https://github.com/mrlevivel/TaskbarSelect/releases) · [Watch the demo](#see-it-in-action) · [User guide](docs/USER_GUIDE.md)
+Free and open source · Windows 11 x64 · Beta 23 · **Unsigned downloads**
 
-![Taskbar Select beta 18 display controls with neutral example monitors](docs/images/displays-beta18.png)
+<a id="see-it-in-action"></a>
 
-*Actual beta 18 controls with illustrative monitor data. [How the previews were made](docs/images/README.md).*
+![Two monitors show the Projects folder outlined on the right. A right-click focuses it there. A left-click on its thumbnail brings it to the left monitor.](docs/images/find-and-move.gif)
 
-## What it does
+[Narrated walkthrough (2:15, MP4)](https://github.com/mrlevivel/TaskbarSelect/releases/download/v1.0.0-beta.23/TaskbarSelect-overview.mp4) · [Read the steps](docs/USER_GUIDE.md#window-movement)
 
-- **Choose your taskbars.** Hide selected secondary taskbars and keep the main one visible.
-- **Bring a window here.** Click its taskbar icon on another monitor to move it there, with relative sizing and Undo.
-- **Find a window before moving it.** On the main Windows taskbar or Ghost Bar, hover over a thumbnail to see the window on its current monitor. Right-click to focus it there, or left-click to bring it to you.
-- **Reach apps with Ghost Bar.** Hover near a hidden taskbar's bottom-center edge to find open windows or search for an app on the display you last focused.
-- **Work from the keyboard.** Move, minimize, pin, focus and arrange windows. Undo also restores shortcut minimizes; a lit corner identifies a pinned window.
-- **Make it yours.** Choose accent colors, focus-frame styles and optional lighting. Pause movement or restore the taskbars whenever you need to.
+<a id="what-it-does"></a>
 
-## See it in action
+## Find it, focus it or bring it here
 
-[Watch the narrated overview — 2 minutes 17 seconds](https://github.com/mrlevivel/TaskbarSelect/releases/download/v1.0.0-beta.18/TaskbarSelect-overview.mp4)
+| On the main Windows taskbar or Ghost Bar | What happens |
+| --- | --- |
+| Hover over a window **thumbnail** | Preview the window on its own screen. The focus frame highlights it when enabled. |
+| **Right-click** the thumbnail | Focus it there without moving it. |
+| **Left-click** the thumbnail | Bring that window to the monitor you clicked on. |
 
-The beta 18 overview shows taskbar moves, Ghost Bar, shortcuts, search, layouts and focus frames using neutral demo windows. See the [user guide](docs/USER_GUIDE.md) for more details.
+If the app has just one window, click its icon directly. **Undo** puts the window back.
 
-## Install and get started
+**Win+Shift+←/→** moves the active window. Taskbar Select lets you bring over a minimized or background window without focusing it first.
 
-1. Download **Setup** and **SHA256SUMS.txt** from the [beta 22 release](https://github.com/mrlevivel/TaskbarSelect/releases/tag/v1.0.0-beta.22), and compare the installer's SHA-256 with its checksum entry. Run Setup, then open Taskbar Select from Start.
-2. In Windows **Settings > Personalization > Taskbar > Taskbar behaviors**, enable **Show my taskbar on all displays**.
-3. In Taskbar Select, use **Identify**, select a secondary display and turn **Show taskbar** Off to hide it. Enable **Ghost Bar** there if you want an app switcher at the bottom edge.
-4. In Taskbar Select, open **Displays → All displays** and turn on **Bring windows to the taskbar I use**. Now you can click a running app’s icon on the screen where you want its window, even when that window is behind other apps.
+## Choose which monitors get a taskbar
 
-**Downloads are unsigned.** Microsoft Defender SmartScreen may show **"Windows protected your PC"** when you open Setup. Use the official release linked above and compare the installer with **SHA256SUMS.txt** to verify file integrity. Keep Windows security protections enabled. If Windows blocks Setup, stop and report the warning.
+Keep the main Windows taskbar. On each secondary display, keep the Windows taskbar, hide it, or choose **Ghost Bar**. Ghost Bar appears when you hover at the bottom center and gets out of the way when you leave.
 
-Setup installs for your Windows user. Windows 11 normally includes the required .NET Framework runtime. A portable ZIP is also available; extract it completely before running. GitHub's **Source code** archives contain the project rather than a ready-to-run app.
-
-Closing Settings leaves the app in the notification area. Use its tray icon to reopen it or choose **Restore and exit**. Startup is optional. Installed and portable copies share saved preferences; [use an isolated profile](docs/USER_GUIDE.md#isolated-portable-trial) for a separate trial.
-
-## Shortcuts, updates and more
-
-See the [user guide](docs/USER_GUIDE.md) for the full shortcut reference, sizing modes, app exclusions, Chrome's **Open new window** search action and appearance controls. The Shortcuts page adds one movement row per connected display and retains saved bindings when a display disconnects.
-
-**Administrator support is optional.** Enable it in Settings for eligible elevated windows such as Task Manager. Before upgrading or uninstalling, turn it fully **Off** and approve Windows' removal prompt if requested. A changed build needs fresh approval when you enable it again. [Administrator support and maintenance](docs/USER_GUIDE.md#optional-administrator-support).
-
-Use **Settings > Check for updates** for published releases. Installed copies offer a separate download and installation confirmation; portable and isolated copies update manually. Preferences and Startup choices are preserved on upgrade. [Update and migration details](docs/USER_GUIDE.md#startup-updates-and-uninstall).
+[![Displays tab showing four monitors. Display 2 uses Ghost Bar, Display 3 keeps its Windows taskbar and Display 4 has no bar.](docs/images/displays.png)](docs/images/displays.png)
 
 <details>
-<summary>Appearance and Settings previews</summary>
+<summary><strong>See the other four tabs</strong></summary>
 
-![Beta 18 focus-frame appearance controls](docs/images/appearance-beta18.png)
+### Apps
 
-![Beta 18 accent choices](docs/images/accent-colors-beta18.png)
+Search installed apps and exclude one from window moves and Ghost Bar, even while it's closed.
 
-![Beta 18 Ghost Bar sensitivity and About controls](docs/images/settings-beta18.png)
+![The Apps tab has an exclusion switch for each app](docs/images/apps.png)
 
-These are cropped previews of real controls with neutral demo data. They do not demonstrate animation or runtime acceptance. See the [image details](docs/images/README.md).
+### Shortcuts
+
+Send a window straight to a display, switch focus, open the layout picker or undo a move. Select a row to change its keys.
+
+![Shortcut overview with named displays and key combinations](docs/images/shortcuts.png)
+
+### Appearance
+
+Preview the active and hovered windows together. Choose a frame style, lighting and a preset or custom accent.
+
+![The live custom color editor shows both window outlines](docs/images/appearance.png)
+
+### Settings
+
+Adjust the Ghost Bar hover area and delay. Use **Try it** to preview the result.
+
+![Sensitivity sliders and the Ghost Bar preview in Settings](docs/images/settings.png)
+
+[How these illustrations and control previews were made](docs/images/README.md)
 
 </details>
 
-## Beta limitations
+<a id="install-and-get-started"></a>
 
-- **Windows 11 x64.** Physical testing has mainly used one four-monitor PC. Windows 10 and replacement taskbars have not been validated; Windows updates can change Explorer behavior.
-- **Native snapping can retain the old taskbar gap.** Optional **Shortcuts > Experimental snapping** provides separate Windows+Left/Right half-window placement and monitor cycling. It starts Off each launch; Snap Assist, groups and quarter layouts can behave differently.
-- Mixed scaling, stacked or disconnected displays, prolonged lock/wake, different-account Windows approval and protected apps have limited physical coverage. An app can refuse an operation even with administrator support.
-- Rocket League worked in **Borderless**; exclusive **Fullscreen** resisted monitor moves.
+## Get started
 
-Read the [release notes](https://github.com/mrlevivel/TaskbarSelect/releases/tag/v1.0.0-beta.22) and [testing scope](TESTING.md) for the qualified download's results and limits.
+**New in Beta 23** · [Quick setup](docs/USER_GUIDE.md#quick-setup) lets you try this with a sample folder before moving any of your own windows.
 
-## Help and privacy
+1. **Verify your download.** Compare the file's SHA-256 with its entry in [SHA256SUMS.txt](https://github.com/mrlevivel/TaskbarSelect/releases/download/v1.0.0-beta.23/SHA256SUMS.txt). Setup installs for your Windows user. For the portable version, extract the entire ZIP first.
+2. In Windows, open **Settings → Personalization → Taskbar → Taskbar behaviors** and enable **Show my taskbar on all displays**.
+3. Open **Quick setup**. Use **Identify** to match the displays, choose your taskbars and leave **Move windows with a click** on to try the example above. Practice with the sample folder, then select **Finish**. You can reopen setup from **Displays**.
+4. To use shortcuts, turn on **Keyboard shortcuts**. With the default keys, **Ctrl+Shift+2** sends the active window straight to Display 2. New profiles start with shortcuts off. Upgrading keeps your saved choices.
 
-Use **Pause all** to restore managed taskbars. If the interface is unavailable, run `TaskbarSelect.exe --restore` from its folder. Retain the files and follow the [recovery guide](docs/USER_GUIDE.md#recovery) if recovery reports an error.
+**Windows may show “Windows protected your PC”** because the downloads are unsigned. A checksum verifies the file against the published copy. It doesn't establish publisher identity. Keep Windows security protections enabled. If Windows blocks the download or Setup, stop and [report the warning](https://github.com/mrlevivel/TaskbarSelect/issues/new/choose).
 
-[Report a bug](https://github.com/mrlevivel/TaskbarSelect/issues/new/choose) with the app version and reproduction steps. Review diagnostics and screenshots before posting; keep private paths, window titles, raw settings and serial numbers out of public reports. Follow [SECURITY.md](SECURITY.md#reporting) for sensitive findings.
+<a id="shortcuts-updates-and-more"></a>
 
-Taskbar Select has no telemetry, advertising or automatic update installation. Settings stay on your PC. Update checks and downloads contact GitHub when requested, without uploading local settings, diagnostics or window information. [Privacy details](docs/USER_GUIDE.md#privacy-and-diagnostics).
+## Good to know
+
+- **Closing the window** leaves Taskbar Select in the tray. **Pause all** restores managed taskbars. Use **Restore and exit** to quit. If the interface is unavailable, see [recovery steps](docs/USER_GUIDE.md#recovery).
+- **Updates are manual.** Choose **Settings → Check for updates**. Installed copies can download and install after confirmation. Portable copies [update manually](docs/USER_GUIDE.md#guided-updates). Both share preferences unless you [use a test profile](docs/USER_GUIDE.md#isolated-portable-trial).
+- **Administrator support is optional** for apps such as Task Manager. Turn it fully off before updating or uninstalling. Each new build needs [fresh approval](docs/USER_GUIDE.md#optional-administrator-support).
+- **Privacy.** Settings stay on your PC. There are no ads or analytics. Update checks and downloads contact GitHub only on request. [What the app reads and stores](docs/USER_GUIDE.md#privacy-and-diagnostics).
+
+<a id="beta-limitations"></a>
+
+## Beta limits and feedback
+
+Windows updates can change Explorer's taskbar behavior. If two thumbnail titles are identical, Taskbar Select can leave the choice to Windows. Native snapping can leave a gap at a hidden taskbar. [Experimental snapping](docs/USER_GUIDE.md#experimental-snapping-session-opt-in) is optional and starts off each session. Fullscreen games and protected apps can refuse moves.
+
+Most physical testing has been on one four-monitor PC. Mixed scaling, reconnects, sleep and wake, and different Windows builds need more coverage. [Testing scope](TESTING.md) · [Try a short check](docs/BETA_TEST_GUIDE.md#short-check)
+
+<a id="help-and-privacy"></a>
+
+[Report a bug](https://github.com/mrlevivel/TaskbarSelect/issues/new/choose) with your app version, monitor layout and steps to reproduce it. Remove personal paths, window titles, raw settings and serial numbers before posting. [Report security issues privately](SECURITY.md#reporting).
 
 [MIT license](LICENSE) · [Build and contribute](CONTRIBUTING.md) · [Artwork](assets/ARTWORK.md)

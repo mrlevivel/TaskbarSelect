@@ -89,7 +89,7 @@ namespace TaskbarSelect
                     if (message.ToInt32() == LeftButtonUp && click != null && click.PreviewOnly) TraceGroupedQa("preview-up-rejected-by-hook");
                     return CallNextHookEx(IntPtr.Zero, code, message, data);
                 }
-                return MouseEvent(code, message, data);
+                return MouseEvent(code, message, data, input);
             }
             finally {
                 mouseCallbackDepth--;

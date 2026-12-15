@@ -100,6 +100,24 @@ namespace TaskbarSelect
 
     internal sealed class WorkAreas
     {
+        internal enum Space { Unconfirmed, Checking, Reclaimed, Full }
+        readonly HashSet<Bar> fullWorkAreas = new HashSet<Bar>();
+        // Present the same readback used to admit snap corrections. A saved
+        // claim or a successful Set alone says nothing about the space today.
+        internal Space SpaceFor(Display display, Bar bar)
+        {
+            if (SnapTargets.Any(a => a.Bar == bar && a.Record.Identity == display.Identity)) return Space.Reclaimed;
+            if (fullWorkAreas.Contains(bar)) return Space.Full;
+            var record = records.Find(r => r.Identity == display.Identity);
+            ReclaimState state;
+            return record != null && reclaims.TryGetValue(record, out state) && state.Observing ?
+                Space.Checking : Space.Unconfirmed;
+        }
+        internal bool WaitingForDisplay(List<Display> displays)
+        {
+            return records.Any(record => displays.Count(d => d.Identity == record.Identity) != 1);
+        }
+        internal bool RestoreWaitingForDisplay { get; private set; }
         internal static string JournalPath { get { return Path.Combine(Path.GetDirectoryName(Program.ConfigPath), "workarea-recovery.json"); } }
         readonly List<AreaRecord> records;
         readonly string journalPath;
@@ -208,10 +226,13 @@ namespace TaskbarSelect
         }
         internal int RestoreAvailable()
         {
+            RestoreWaitingForDisplay = false;
+            fullWorkAreas.Clear();
             SnapTargets.Clear();
             foreach (var state in reclaims.Values) state.Observing = false;
             if (records.Count == 0) return 0;
             var displays = platform.Displays();
+            RestoreWaitingForDisplay = WaitingForDisplay(displays);
             foreach (var record in records.ToArray()) Restore(record, displays, true);
             return records.Count;
         }
@@ -227,6 +248,7 @@ namespace TaskbarSelect
         internal void RestoreSelected(IEnumerable<SnapCorrectionArea> selected)
         {
             var scope = new HashSet<SnapCorrectionArea>(selected);
+            fullWorkAreas.Clear();
             SnapTargets.RemoveAll(a => { SnapCorrectionArea area; return SnapCorrectionArea.TryCapture(a.Record, out area) && scope.Contains(area); });
             var displays = platform.Displays();
             foreach (var record in records.ToArray()) {
@@ -326,6 +348,7 @@ namespace TaskbarSelect
         internal void Update(List<Bar> bars, List<Display> displays, Settings settings, bool enabled)
         {
             long generation = ++updateGeneration;
+            fullWorkAreas.Clear();
             SnapTargets.Clear();
             var targets = enabled ? bars.Where(b => Policy.Hide(b, displays, settings) && platform.OwnedHidden(b)).ToList() : new List<Bar>();
             foreach (var record in records.ToArray()) {
@@ -377,6 +400,10 @@ namespace TaskbarSelect
                 AreaRecord record = records.Find(r => r.Identity == display.Identity);
                 var current = platform.Monitor(bar);
                 // Set's success result is not proof that Explorer retained the request.
+                if (record == null && current.HasValue && (current.Value.Flags & 1) == 0 &&
+                    String.Equals(current.Value.Device, display.Device, StringComparison.OrdinalIgnoreCase) &&
+                    AreaPolicy.Contains(current.Value.Monitor, current.Value.Work) &&
+                    AreaPolicy.Equal(current.Value.Work, current.Value.Monitor)) fullWorkAreas.Add(bar);
                 if (record != null && displays.Count(d => d.Identity == record.Identity) == 1 &&
                     current.HasValue && String.Equals(current.Value.Device, display.Device, StringComparison.OrdinalIgnoreCase) &&
                     (current.Value.Flags & 1) == 0 &&

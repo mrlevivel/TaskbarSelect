@@ -56,15 +56,16 @@ namespace TaskbarSelect
         internal string OwnedSnapPrototypeStatus = "Off — uses normal Windows snapping";
         bool OwnedSnapAllowed
         {
-            get { return OwnedSnapRuntimePolicy.Allowed(DesktopRuntime, ownedSnapWanted, !disposed && EffectiveEnabled,
+            get { return Settings != null && Settings.KeyboardShortcutsEnabled &&
+                OwnedSnapRuntimePolicy.Allowed(DesktopRuntime, ownedSnapWanted, !disposed && EffectiveEnabled,
                 MovementPaused, LayoutRecoveryPending, exitPreparing, RefreshDisplayIdentity); }
         }
         internal void SetOwnedSnapPrototype(bool enabled)
         {
-            if (!DesktopRuntime) return;
+            if (!DesktopRuntime || (enabled && (Settings == null || !Settings.KeyboardShortcutsEnabled))) return;
             StopOwnedSnapInput(); ownedSnapWanted = enabled;
             if (enabled) {
-                if (ownedSnapKeyboard == null) ownedSnapKeyboard = new OwnedSnapKeyboard(ApplyOwnedSnapNotice);
+                if (ownedSnapKeyboard == null) ownedSnapKeyboard = new OwnedSnapKeyboard(ApplyOwnedSnapNotice, delegate { return OwnedSnapAllowed; });
                 ownedSnapKeyboard.AdvanceEpoch(ownedSnapEpoch);
                 if (!ownedSnapKeyboard.Enable()) { ownedSnapWanted = false; OwnedSnapPrototypeStatus = ownedSnapKeyboard.Error; }
                 else OwnedSnapPrototypeStatus = "On — Windows+Left/Right; Undo restores the last step";

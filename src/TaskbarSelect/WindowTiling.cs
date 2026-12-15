@@ -31,13 +31,13 @@ namespace TaskbarSelect
                 unchecked((uint)GetWindowLong(window, -20)), dpi == 0 ? 96 : dpi)
                 ? new Size(Math.Max(0, bounds.Right - bounds.Left - 100), Math.Max(0, bounds.Bottom - bounds.Top - 100)) : Size.Empty;
         }
-        internal static WindowTileMinimum ReadMinimum(IntPtr window)
+        internal static WindowTileMinimum ReadMinimum(IntPtr window, uint timeout = 80)
         {
             IntPtr memory = Marshal.AllocHGlobal(Marshal.SizeOf(typeof(MinimumInfo)));
             try {
                 Marshal.StructureToPtr(new MinimumInfo(), memory, false);
                 IntPtr result;
-                if (SendMessageTimeout(window, 0x0024, IntPtr.Zero, memory, 0x0002 | 0x0020, 80, out result) == IntPtr.Zero)
+                if (SendMessageTimeout(window, 0x0024, IntPtr.Zero, memory, 0x0002 | 0x0020, timeout, out result) == IntPtr.Zero)
                     return new WindowTileMinimum { Error = Marshal.GetLastWin32Error() };
                 var value = (MinimumInfo)Marshal.PtrToStructure(memory, typeof(MinimumInfo));
                 return new WindowTileMinimum { Available = value.MinimumTrack.X >= 0 && value.MinimumTrack.Y >= 0,

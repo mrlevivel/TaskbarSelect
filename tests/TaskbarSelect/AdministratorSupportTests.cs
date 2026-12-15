@@ -186,7 +186,8 @@ namespace TaskbarSelect
                 check(AdministratorSupport.ValidFocus(new long[] { 2, index, 0, 1, 3, 1, 0 }), "Focus accepts a numeric allowlisted accent index " + index);
             check(!AdministratorSupport.ValidFocus(new long[] { 2, FocusAppearance.Presets.Length, 0, 1, 3, 1, 0 }) &&
                 !AdministratorSupport.ValidFocus(new long[] { 2, 0, 2, 1, 3, 1, 0 }) &&
-                !AdministratorSupport.ValidFocus(new long[] { 2, 0, 0, 1, 4, 1, 0 }) &&
+                !AdministratorSupport.ValidFocus(new long[] { 2, 0, 0, 1, 7, 1, 0 }) &&
+                !AdministratorSupport.ValidFocus(new long[] { 2, 0, 0, 1, 4294967300L, 1, 0 }) &&
                 !AdministratorSupport.ValidFocus(new long[] { 2, 0, 0, 1, 3, 1, 2 }), "Focus rejects arbitrary color indices, boolean values and lighting modes");
             check(AdministratorSupport.ValidToken("74a5a692966c4c07a97e374ed87a066e") && !AdministratorSupport.ValidToken(new string('0', 32)) &&
                 !AdministratorSupport.ValidToken("..\\settings.json") && !AdministratorSupport.ValidToken("74a5a692-966c-4c07-a97e-374ed87a066e"),
@@ -407,8 +408,50 @@ namespace TaskbarSelect
                     }
                 }
         }
+        static void ApprovalFailureReporting(Action<bool, string> check)
+        {
+            const BindingFlags flags = BindingFlags.Instance | BindingFlags.NonPublic;
+            var fail = typeof(AdministratorSupport).GetMethod("FailLaunch", flags);
+            var finish = typeof(AdministratorSupport).GetMethod("RecordBootstrapExit", flags);
+            foreach (bool stopFirst in new[] { false, true }) {
+                using (var broker = new AdministratorSupport()) {
+                    fail.Invoke(broker, new object[] { 0, "WindowsApproval", true, new EndOfStreamException(), null });
+                    check(!broker.ApprovalCancelled && broker.LastError == "",
+                        "Approval EOF alone neither blames authentication nor claims cancellation");
+                    if (stopFirst) broker.StopForExit(0);
+                    finish.Invoke(broker, new object[] { 0, true, 111 });
+                    if (!stopFirst) broker.StopForExit(0);
+                    check(broker.ApprovalCancelled && broker.LastError == "" && broker.Status == "Off" &&
+                        broker.LastIncident.Contains("bootstrapExit=111") && !broker.LastIncident.Contains("authenticate"),
+                        "Confirmed cancellation survives either ordering of controller stop and approval host exit");
+                    fail.Invoke(broker, new object[] { 1, "BootstrapIdentity", true, new UnauthorizedAccessException(), null });
+                    finish.Invoke(broker, new object[] { 0, true, 111 });
+                    check(!broker.ApprovalCancelled && broker.LastError.Contains("BootstrapIdentity"),
+                        "A stale cancellation cannot relabel a later identity failure");
+                }
+            }
+            using (var broker = new AdministratorSupport()) {
+                fail.Invoke(broker, new object[] { 0, "WindowsApproval", false, new System.ComponentModel.Win32Exception(1223), null });
+                finish.Invoke(broker, new object[] { 0, true, null });
+                check(broker.ApprovalCancelled && broker.LastError == "", "Direct Windows cancellation needs no bootstrap exit");
+            }
+            foreach (var item in new[] {
+                new { Phase = "WindowsApproval", Verified = true, Drained = true, Exit = 112 },
+                new { Phase = "WindowsApproval", Verified = true, Drained = false, Exit = 111 },
+                new { Phase = "WindowsApproval", Verified = false, Drained = true, Exit = 111 },
+                new { Phase = "BootstrapIdentity", Verified = true, Drained = true, Exit = 111 }
+            }) {
+                using (var broker = new AdministratorSupport()) {
+                    fail.Invoke(broker, new object[] { 0, item.Phase, item.Verified, new EndOfStreamException(), null });
+                    finish.Invoke(broker, new object[] { 0, item.Drained, item.Exit });
+                    check(!broker.ApprovalCancelled && broker.LastError.Contains(item.Phase) && broker.LastError.Contains("bootstrapExit="),
+                        "Non-cancellation exits, unconfirmed shutdown and failures outside verified approval keep diagnostic evidence");
+                }
+            }
+        }
         static void FailureRetention(Action<bool, string> check)
         {
+            ApprovalFailureReporting(check);
             var type = typeof(AdministratorSupport); const BindingFlags flags = BindingFlags.Static | BindingFlags.NonPublic;
             var describe = type.GetMethod("FailureEvidence", flags); var fail = type.GetMethod("Fail", BindingFlags.Instance | BindingFlags.NonPublic);
             string first = (string)describe.Invoke(null, new object[] { "Administrator support did not respond.", "FocusDeadline", 17, -1,

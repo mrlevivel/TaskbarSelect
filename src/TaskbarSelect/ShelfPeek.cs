@@ -382,23 +382,10 @@ namespace TaskbarSelect
             return frame;
         }
 
-        internal static Color ComplementaryBorder(string preset)
-        { return OppositeHue(FocusAppearance.Accent(preset, true)); }
-
-        static Color OppositeHue(Color accent)
-        {
-            // Reflect RGB around its channel midpoint to rotate hue by 180°,
-            // preserving saturation and lightness of the bright palette accent.
-            int minimum = Math.Min(accent.R, Math.Min(accent.G, accent.B));
-            int maximum = Math.Max(accent.R, Math.Max(accent.G, accent.B));
-            int sum = minimum + maximum;
-            return Color.FromArgb(sum - accent.R, sum - accent.G, sum - accent.B);
-        }
-
         internal static FocusIndicatorVisual CreatePreviewFrame(FocusIndicatorTarget target, Settings settings, bool dark, bool allowLighting)
         {
             if (settings == null) return null;
-            return ColorPreviewFrame(CreateNormalFrame(target, settings, dark, allowLighting), settings.AccentPreset);
+            return FocusIndicatorVisual.ColorPreviewFrame(CreateNormalFrame(target, settings, dark, allowLighting), settings.AccentPreset);
         }
 
         static FocusIndicatorVisual CreateNormalFrame(FocusIndicatorTarget target, Settings settings, bool dark, bool allowLighting)
@@ -407,17 +394,6 @@ namespace TaskbarSelect
                 FocusLightingMode.None;
             return FocusIndicatorVisual.Create(target, FocusAppearance.FrameStyle(settings.FocusIndicatorStyle), settings.AccentPreset, dark, false,
                 (int)lighting, settings.FocusIndicatorFinish);
-        }
-
-        static FocusIndicatorVisual ColorPreviewFrame(FocusIndicatorVisual visual, string preset)
-        {
-            if (visual == null) return null;
-            var accent = ComplementaryBorder(preset);
-            visual.AccentColor = accent;
-            if (!visual.GlowColor.IsEmpty) visual.GlowColor = Color.FromArgb(visual.GlowColor.A, accent);
-            if (visual.Finish == FocusFrameFinish.AccentOutline) visual.Outer = visual.Inner = accent;
-            else visual.Inner = OppositeHue(visual.Inner);
-            return visual;
         }
 
         internal void UpdatePreviewFrame(Settings settings, IntPtr anchorWindow, Rectangle frameClip = default(Rectangle))

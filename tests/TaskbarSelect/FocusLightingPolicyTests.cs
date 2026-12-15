@@ -24,24 +24,28 @@ namespace TaskbarSelect
         }
         internal static void Run(Action<bool, string> check)
         {
-            foreach (int invalid in new[] { Int32.MinValue, -2, -1, 4, Int32.MaxValue }) {
+            FocusLightTests.Run(check);
+            foreach (int invalid in new[] { Int32.MinValue, -2, -1, 7, Int32.MaxValue }) {
                 check(FocusAppearance.NormalizeLighting(invalid) == -1 &&
                     FocusAppearance.ResolveLighting(invalid, true) == FocusLightingMode.SubtleGlow &&
                     FocusAppearance.ResolveLighting(invalid, false) == FocusLightingMode.None,
                     "Absent or unsupported lighting carries forward the saved legacy glow flag");
             }
-            for (int lighting = 0; lighting <= 3; lighting++) {
-                check(FocusAppearance.NormalizeLighting(lighting) == lighting &&
-                    (int)FocusAppearance.ResolveLighting(lighting, true) == lighting &&
-                    (int)FocusAppearance.ResolveLighting(lighting, false) == lighting,
+            for (int lighting = 0; lighting <= 6; lighting++) {
+                check(AdministratorSupport.ValidFocus(new long[] { 2, 0, 0, 1, lighting, 1, 0 }),
+                    "The helper recognizes the same explicit lighting choices as the app");
+                int resolved = lighting == 4 ? 5 : lighting;
+                check(FocusAppearance.NormalizeLighting(lighting) == resolved &&
+                    (int)FocusAppearance.ResolveLighting(lighting, true) == resolved &&
+                    (int)FocusAppearance.ResolveLighting(lighting, false) == resolved,
                     "An explicit lighting choice takes precedence over the legacy flag");
             }
             foreach (int dpi in new[] { 96, 120, 144, 168, 192, 288, 384, 768 }) {
                 var target = Target(); target.Dpi = dpi;
-                foreach (int lighting in new[] { 2, 3 }) {
+                foreach (int lighting in new[] { 2, 3, 4, 5, 6 }) {
                     var visual = FocusIndicatorVisual.Create(target, FocusIndicatorMode.InsetEdge, "Mint", true, false, lighting);
                     int width = (6 * dpi + 48) / 96;
-                    check(visual != null && (int)visual.Lighting == lighting && visual.GlowWidth == width &&
+                    check(visual != null && (int)visual.Lighting == (lighting == 4 ? 5 : lighting) && visual.GlowWidth == width &&
                         visual.Bounds == FocusIndicatorVisual.Expand(target.Frame, width) && visual.GlowColor.A == 96 &&
                         visual.AccentColor == FocusAppearance.Accent("Mint", true) && visual.Dark &&
                         visual.Thickness == Math.Max(2, (2 * dpi + 48) / 96) && visual.Target.Frame == target.Frame,

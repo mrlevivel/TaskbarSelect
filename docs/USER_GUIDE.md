@@ -1,22 +1,22 @@
 # Taskbar Select User Guide
 
-> **Beta 22 for Windows 11 x64.** See the [testing scope](../TESTING.md) and [release page](https://github.com/mrlevivel/TaskbarSelect/releases/tag/v1.0.0-beta.22) for executed checks and known limitations.
+> **Beta 23 for Windows 11 x64.** See the [testing scope](../TESTING.md) and [release page](https://github.com/mrlevivel/TaskbarSelect/releases/tag/v1.0.0-beta.23) for executed checks and known limitations.
 
-This guide covers connected-display shortcuts, relative sizing for snapped and floating windows, and maximized-move Undo alongside existing features. Normal launch uses the production profile. The **isolated test** label appears only with an explicit trial profile.
+Start with [Quick setup](#quick-setup), then use [Displays](#taskbars-and-displays), [Apps](#app-exclusions), [Shortcuts](#monitor-shortcuts-and-fullscreen-movement), [Appearance](#focus-appearance) and [Settings](#startup-updates-and-uninstall) to fine-tune the app. Closing Settings leaves the app running in the tray.
 
 <a id="installing-the-private-beta"></a>
 
 ## Installing the Beta
 
-Download beta 22 from the [official release page](https://github.com/mrlevivel/TaskbarSelect/releases/tag/v1.0.0-beta.22). Choose Setup or the portable package; GitHub's source-code archives contain the project rather than a ready-to-run app.
+Download beta 23 from the [official release page](https://github.com/mrlevivel/TaskbarSelect/releases/tag/v1.0.0-beta.23). Choose Setup or the portable package. GitHub's source-code archives are for building the project.
 
-1. Download **TaskbarSelect-1.0.0-beta.22-Setup.exe** and the matching **SHA256SUMS.txt** from that release page.
-2. Compare the installer's SHA-256 with the matching line in `SHA256SUMS.txt`. In PowerShell opened in the download folder, run `Get-FileHash .\TaskbarSelect-1.0.0-beta.22-Setup.exe -Algorithm SHA256`.
+1. Download **TaskbarSelect-1.0.0-beta.23-Setup.exe** and the matching **SHA256SUMS.txt** from that release page.
+2. Compare the installer's SHA-256 with the matching line in `SHA256SUMS.txt`. In PowerShell opened in the download folder, run `Get-FileHash .\TaskbarSelect-1.0.0-beta.23-Setup.exe -Algorithm SHA256`.
 3. Run Setup and keep the default per-user location unless you have a reason to choose another. No administrator access is needed. Open **Taskbar Select** from the Start menu after installation.
 
 Use 64-bit Windows 11. Windows includes the .NET Framework runtime used by Taskbar Select, so a separate runtime installation is normally unnecessary. The app and installer are unsigned; SmartScreen may warn. A matching checksum confirms the download's integrity, not the publisher's identity. If Windows or security software blocks the build, stop and check with the person providing it; do not change security settings to complete this guide.
 
-For a portable trial, verify **TaskbarSelect-1.0.0-beta.22-portable.zip** against the supplied checksum, extract the whole archive into a folder you can keep, and open `TaskbarSelect.exe`. It uses the same Windows-user settings and Startup entry as an installed copy. Before switching copies, use the running app's tray menu **Restore and exit**, then confirm it stopped and taskbars were restored. Closing the settings window leaves it running.
+For a portable trial, verify **TaskbarSelect-1.0.0-beta.23-portable.zip** against the supplied checksum, extract the whole archive into a folder you can keep, and open `TaskbarSelect.exe`. It uses the same Windows-user settings and Startup entry as an installed copy. Before switching copies, use the running app's tray menu **Restore and exit**, then confirm it stopped and taskbars were restored. Closing the settings window leaves it running.
 
 <a id="isolated-beta13-portable-trial"></a>
 
@@ -25,7 +25,7 @@ For a portable trial, verify **TaskbarSelect-1.0.0-beta.22-portable.zip** agains
 After extracting the portable package, use **Restore and exit** in any running Taskbar Select copy. Launch an explicit separate profile from PowerShell in the extracted folder.
 
 ```powershell
-$testProfile = Join-Path $env:LOCALAPPDATA 'TaskbarSelect-beta20-trial'
+$testProfile = Join-Path $env:LOCALAPPDATA 'TaskbarSelect-beta23-trial'
 Start-Process -FilePath (Join-Path $PWD 'TaskbarSelect.exe') -ArgumentList ('--test-profile "{0}"' -f $testProfile)
 ```
 
@@ -33,7 +33,7 @@ This mode disables Startup changes and production uninstall, reuses only its tri
 
 ### Preserve Choices Before a Fresh-Install Trial
 
-Upgrading or extracting into a new folder preserves existing choices; it does not create a clean profile. An explicit test profile, separate Windows user or test PC gives clean defaults without changing your usual profile. With no previous settings or Startup entry, all taskbars remain visible, taskbar-click movement/Ghost Bar/startup are off, and sensitivity defaults to 480 pixels wide, 6 pixels high and 100 ms. The focus frame starts on with Muted edge and no frame lighting, using Forest Green as the app accent. Existing saved appearance choices are retained. Default shortcuts are enabled, including Ctrl+Shift+M to minimize, Ctrl+Shift+P to toggle always on top and Ctrl+Shift+Backspace to Undo; fullscreen movement remains off.
+An upgrade or a second copy in another folder uses your existing choices. To try the first run without resetting them, use a new test profile, a separate Windows user or a test PC. On a fresh profile without an existing Startup entry, **Skip setup** leaves the normal taskbars visible, with movement, Ghost Bar, global shortcuts, fullscreen moves and Startup off. The focus frame starts on with Muted edge, no lighting and Forest Green. Ghost Bar defaults to a 480 × 6 pixel area and a 100 ms delay.
 
 Before uninstalling or making a same-profile fresh-install trial:
 
@@ -45,11 +45,34 @@ If administrator support is enabled or saved, first turn **Settings > Administra
 
 Uninstalling through **Settings > Apps > Installed apps > Taskbar Select** removes saved settings and the app's owned Startup shortcut only after recovery succeeds. To return to backed-up choices after the trial, stop the app again, restore `settings.json` to its original folder, and restore the backed-up shortcut only when its original target still exists. Keep Windows' Startup-app state as recorded. These backups contain local preferences and paths; do not upload them with feedback.
 
+## Quick setup
+
+Quick setup opens on the first interactive launch of a fresh profile. You can also open it from **Displays → Quick setup**. Existing users can try it without resetting their profile.
+
+1. Watch the example of a folder moving between two screens and choose **Get started**.
+2. Pick a monitor on your map or in the list. **Identify** shows the Windows number on each display. Choose a taskbar option for each secondary monitor. The main Windows taskbar stays visible.
+3. Review **Move windows with a click**, **Focus frame**, **Keyboard shortcuts** and **Start with Windows**. On a fresh multi-monitor setup, click-to-move is suggested. Keyboard shortcuts require opting in. An isolated test profile cannot change Windows Startup.
+4. Practice on the sample screens. Hover over the highlighted folder icon, then its thumbnail. Right-click the thumbnail to focus the folder where it is. Left-click the icon or thumbnail to bring it over. You can move it back from the opposite screen or watch **Show me**. Your real windows stay put.
+
+Choose **Finish** to apply your choices. **Skip setup** on first launch or **Cancel** on a return visit discards the draft. If you change the display layout during setup, reopen it and check the monitor map again.
+
+![Quick setup showing taskbar options for a selected monitor](images/quick-setup.png)
+
 ## Taskbars and Displays
 
 Enable **Show my taskbar on all displays** in Windows Settings > Personalization > Taskbar > Taskbar behaviors. Taskbar Select cannot create secondary taskbars when Windows has disabled them.
 
-Use **Identify** to show the Windows display number on each screen. Select a monitor in the map, then set **Show taskbar**. The main display's taskbar is protected and cannot be hidden. Changes save immediately; a first launch with fresh settings leaves all taskbars visible until you make a selection. Existing choices are preserved.
+Use **Identify** to show each Windows display number. Select a monitor in the map, then choose a mode. Changes on **Displays** save as you make them.
+
+| Mode | On that screen |
+| --- | --- |
+| **Windows taskbar** | Keep the normal taskbar. This is the only mode on the main screen. |
+| **Ghost Bar** | Hide the Windows taskbar and show an app switcher when you hover near the bottom center. |
+| **Hidden** | Hide both bars. |
+
+The selected mode is your saved choice. If Windows hasn't applied it, select the display to read its status. Check the Windows setting above, then use **Refresh** to check again.
+
+![The display map with Ghost Bar on a secondary monitor](images/displays.png)
 
 Monitor labels use the manufacturer and model reported through EDID, falling back to manufacturer/product identifiers when a friendly name is unavailable. **Nickname** adds a local label; press Enter or leave the field to save it. It does not rename the monitor in Windows.
 
@@ -61,7 +84,7 @@ Hover over an information marker or control for help. Closing the settings windo
 
 ## Window Movement
 
-**Bring windows to the taskbar I use**, under **All displays**, is an optional experiment, off by default. Click an app's taskbar button on another monitor to bring its window there. For grouped windows, hover or click to open the thumbnails, then choose one; only that selected window should move. Same-monitor clicks retain normal Windows behavior, including native grouped-window previews.
+Turn on **Displays → All displays → Bring windows to the taskbar I click**. With a single window, click its taskbar icon on the monitor where you want it, even if it is minimized or behind another window. For a group, open its thumbnails and left-click just the window you want. Same-screen icon clicks keep Windows' usual behavior.
 
 On the main Windows taskbar, point inside a window's thumbnail to see the matching window on its own monitor. Right-click the thumbnail to focus the window there, or left-click to bring it to your monitor. If the group contains identical titles, Taskbar Select skips the hover cue for those thumbnails and leaves their right-clicks to Windows. It can still identify the other titles.
 
@@ -80,15 +103,25 @@ With relative sizing, a continuous series of moves remembers the original layout
 
 ### App Exclusions
 
-On **Apps**, choose **Add app** and select a running application to leave on its current monitor. All of that app's windows retain native Windows behavior. **Remove exclusion** makes the selected app follow the global movement setting again; it does not change the app's own settings.
+Open **Apps**. The first list shows running apps and saved exclusions. Turn a switch on to exclude that app from Taskbar Select's moves and Ghost Bar. The switch applies to every window of that app. Turn it off to remove the exclusion. If a closed app disappears from the list after removal, **Restore exclusion** adds it back.
 
-Desktop apps match their executable path; packaged apps match their Windows app identity. Excluded apps also stay out of the Ghost Bar.
+Type a name in **Search installed apps** to find a supported app without launching it. Switch it on to exclude it the next time it opens. Clear the search to return to running and saved apps. Use **Refresh** if the list has changed. If a portable app has no searchable shortcut, open the app and refresh the running list.
+
+![Paint is excluded even while it is closed](images/apps.png)
+
+Desktop apps match their executable path. Packaged apps match their Windows app identity. An exclusion leaves the app's own settings unchanged.
 
 <a id="monitor-shortcuts-and-fullscreen-movement-beta8"></a>
 
 ### Monitor Shortcuts and Fullscreen Movement
 
-**Shortcuts > Window movement** shows one row per connected Windows display. Displays 1–4 default to Ctrl+Shift+1 through Ctrl+Shift+4. Choose a shortcut for any additional display. Bindings follow Windows display numbers and stay saved while a display is disconnected. They activate when the corresponding display number returns. Shortcuts work independently of taskbar-click movement. Pause moves and Pause all suspend them. The Taskbar Select Settings window can move and be undone like other eligible windows.
+Turn on **Shortcuts → Keyboard shortcuts** to register the keys shown on this page. A fresh profile starts with the switch off. Switching it off again keeps your choices. Upgrades preserve existing bindings, including disabled ones.
+
+**Shortcuts → Move to display** shows one row per connected Windows display. Displays 1–4 default to Ctrl+Shift+1 through Ctrl+Shift+4. Choose a shortcut for any additional display. Bindings follow Windows display numbers and stay saved while a display is disconnected. They activate when the corresponding display number returns. Shortcuts work independently of taskbar-click movement. Pause moves and Pause all suspend them. The Taskbar Select Settings window can move and be undone like other eligible windows.
+
+To edit a shortcut, select its row. Choose at least two of **Ctrl**, **Alt** and **Shift**. Click **Main key** and press the key you want, enter a complete combination or use the drop-down list. **Esc** stops key capture. Check the combination and select **Save**. To leave just this action without a shortcut, use the switch in its editor and save.
+
+![Editing a display shortcut using the main key field](images/edit-shortcut.png)
 
 Your existing Undo binding is preserved. If it uses a new default monitor chord, that monitor binding starts off. Each binding reports registration conflicts; failed edits keep the previous registrations. Unrelated settings changes remain available after legacy migration.
 
@@ -96,7 +129,7 @@ Your existing Undo binding is preserved. If it uses a new default monitor chord,
 
 ### Directional Focus and Window Layouts
 
-**Shortcuts > Focus** configures four directional focus shortcuts, and **Shortcuts > Layout** configures the layout picker. Their defaults are **Ctrl+Shift+Alt+Left/Right/Up/Down** and **Ctrl+Shift+Alt+Space**. Existing monitor, Undo, close and search choices take priority; conflicting new defaults start off. Each binding can be changed or turned off, and registration failures retain the previous usable binding.
+**Shortcuts → Switch focus** configures four directional focus shortcuts, and **Shortcuts → Window actions** configures the layout picker. Their defaults are **Ctrl+Shift+Alt+Left/Right/Up/Down** and **Ctrl+Shift+Alt+Space**. Existing monitor, Undo, close and search choices take priority. Conflicting new defaults start off. Each binding can be changed or turned off, and registration failures retain the previous usable binding.
 
 Directional focus selects an eligible window in the chosen physical direction, prioritizing windows aligned with the current window. It works with side-by-side and stacked positions, does not wrap at an edge, and does not resize windows or replace Undo history. Minimized, excluded, hidden and helper windows are skipped. Windows can refuse focus.
 
@@ -106,7 +139,7 @@ Layouts respect the monitor's usable area and the app's minimum size. A large mi
 
 ### Experimental snapping (session opt-in)
 
-Turn **Shortcuts > Experimental snapping > Use experimental snapping** On to let Taskbar Select handle Windows+Left/Right for eligible app windows. It starts Off every time the app launches, including after an ordinary exit or restart. Enable it again only when wanted. Turning it Off leaves the current window positions in place and returns those keys to Windows.
+Turn **Shortcuts → Experimental snapping** On to let Taskbar Select handle Windows+Left/Right for eligible app windows. It starts Off every time the app launches, including after an ordinary exit or restart. Enable it again only when wanted. Turning it Off leaves the current window positions in place and returns those keys to Windows.
 
 The first press places the window in that side's half of its display. Repeating toward the outer edge cycles to the opposite half of the next display in that direction, wrapping around connected displays. Each step uses full display bounds where Taskbar Select hides the taskbar and the work area where the taskbar is visible. This is a separate app-owned layout mode: native Snap Assist, Snap groups, suggestions, quarter layouts and continuation behavior can differ. It does not automatically correct existing native snapped or maximized windows.
 
@@ -114,7 +147,7 @@ The mode handles eligible resizable windows that are neither minimized nor maxim
 
 ### Window actions and Ghost Bar search
 
-The default shortcuts are Ctrl+Shift+1–4 for monitor movement, Ctrl+Shift+Backspace for Undo, **Ctrl+Shift+W** for a normal close request, **Ctrl+Shift+M** to minimize, **Ctrl+Shift+P** to toggle always on top, and **Ctrl+Shift+Space** for animated app search. Change or turn off the window actions in **Shortcuts > Window actions**. Saved bindings are retained; an existing saved binding wins over a colliding new default. Existing app shortcuts using these chords are overridden while the global binding is active; a chord registered by another application is reported as unavailable without discarding your previous binding or blocking unrelated settings changes.
+With **Keyboard shortcuts** on, the default keys are Ctrl+Shift+1–4 for monitor movement, Ctrl+Shift+Backspace for Undo, **Ctrl+Shift+W** for a normal close request, **Ctrl+Shift+M** to minimize, **Ctrl+Shift+P** to toggle always on top, and **Ctrl+Shift+Space** for animated app search. Change or turn off the window actions in **Shortcuts > Window actions**. Saved bindings are retained. An existing saved binding wins over a colliding new default. Existing app shortcuts using these chords are overridden while the global binding is active; a chord registered by another application is reported as unavailable without discarding your previous binding or blocking unrelated settings changes.
 
 Keyboard search opens on the most recently selected monitor: clicking its desktop counts even when Windows leaves the previous app focused. Focusing or moving an app to another monitor also updates the selection. If that display is no longer available, search falls back to the main monitor. It works on the main display and displays without Ghost Bar. The destination remains fixed while you type or an app opens. Search requests and verifies typing focus. Its shortcut toggles the panel: press once to open, again to close, then again after dismissal to open a fresh search. Press Enter or click a result to open or bring its verified window there. Escape, the close button or an outside click also dismisses search and cancels pending placement; the outside click still reaches its target. Pause moves disables search/placement; Pause all disables every action shortcut. Closing uses the app's normal behavior, so a save prompt, tray hiding, or an app refusing to close remains possible. It does not force termination, alter Undo, or close the desktop/taskbar.
 
@@ -132,9 +165,19 @@ Right-click a result, or select it and press Apps/Shift+F10, for **Open or bring
 
 **Open new window** requests a separate Chrome window at normal permissions. Only a uniquely verified window newly observed after that request can be placed on the captured search display. It does not move a preexisting Chrome window as a fallback. If Chrome opens but its new window cannot be verified, place it manually. Typed search text is never added to the launch command. Right-clicking inside the search field retains the normal text-edit menu.
 
-Select a secondary display whose taskbar is hidden, then enable **Ghost Bar**. Briefly hover at the bottom-center edge of that screen to see eligible open windows, including those already on this monitor. Hover over or click an app with several windows to open thumbnail previews with titles, even when some windows are local. Choose a remote window to bring it here; choose a local window to focus or restore it without minimizing it. A single-window icon also minimizes its already-active local window. Local actions do not replace the last move's undo entry, and restores preserve normal/maximized state. Move the pointer away or press Escape to dismiss the Ghost Bar. If Windows cannot supply a preview, the title and icon remain available; previewing never restores a minimized window.
+In **Displays**, select a secondary monitor and choose **Ghost Bar**. Briefly hover at the bottom-center edge of that screen to see eligible open windows, including those already on this monitor. Hover over or click an app with several windows to open thumbnail previews with titles, even when some windows are local. Choose a remote window to bring it here. Choose a local window to focus or restore it without minimizing it. A single-window icon also minimizes its already-active local window. Local actions do not replace the last move's undo entry, and restores preserve normal/maximized state. Move the pointer away or press Escape to dismiss the Ghost Bar. If Windows cannot supply a preview, the title and icon remain available. Previewing never restores a minimized window.
 
-In **Settings > Ghost Bar sensitivity**, set **Activation width** (80-960 physical pixels), **Activation height** (1-96 physical pixels) and **Hover delay** (100-1,500 ms). These settings save immediately and apply to every Ghost Bar. New profiles default to 480 pixels wide, 6 pixels high and 100 ms; a narrower or shallower strip or longer delay can reduce accidental openings near playback controls. Height changes in one-pixel steps. Existing saved values are retained, with the released 24-pixel fallback when an older settings file has no saved height. The strip stays centered and wholly inside each display. On stacked screens, try a taller activation area and pause inside the upper monitor's bottom-center strip before the pointer crosses into the lower screen. Changing sensitivity starts a fresh hover; app-icon and full-size preview delays keep their existing timing.
+In **Settings → Ghost Bar sensitivity**, drag a slider or enter a value. **Try it** demonstrates the activation area and delay in the small on-page preview. **Use defaults** resets all three values. A higher delay or smaller strip helps when Ghost Bar opens accidentally near video controls.
+
+| Setting | Range | Default |
+| --- | --- | --- |
+| Activation width | 80–960 physical pixels | 480 px |
+| Activation height | 1–96 physical pixels | 6 px |
+| Hover delay | 100–1,500 ms | 100 ms |
+
+These settings apply to all Ghost Bars. Older profiles with no saved height retain the previous 24-pixel fallback. On stacked screens, try a taller strip and pause at the upper monitor's bottom center before crossing to the lower one. These controls only affect opening Ghost Bar.
+
+![Ghost Bar sensitivity options, in-app preview and reset link](images/settings.png)
 
 Focus **Activation width** or **Activation height** to preview the actual activation strip on eligible Ghost Bar displays. Adjusting either value updates the highlighted area and its effective width × height label. The area fits within the display; its dimensions stay in physical pixels at different DPI scales. Leaving both size fields hides the preview. The highlight keeps focus on the setting and lets clicks pass through; Ghost Bar activation is suspended until the preview ends.
 
@@ -160,23 +203,24 @@ Grouped previews float without an enclosing panel. Hover over a preview for its 
 
 Up to ten moves are held in memory for the current session. A closed window, disconnected display, or changed work area can make undo unavailable.
 
-Normal exit, Pause all and showing an individual taskbar restore managed taskbars and their reserved work areas with bounded recovery checks. Showing one taskbar leaves other hidden displays unchanged. If recovery cannot be confirmed, movement stays paused and the status explains how to retry; reconnect a missing display before retrying recovery.
+Normal exit, Pause all and showing an individual taskbar restore managed taskbars and their reserved work areas with bounded recovery checks. Showing one taskbar leaves other hidden displays unchanged. If recovery cannot be confirmed, movement stays paused and the status explains how to retry. Reconnect a missing display if needed. If the app offers **Retry exit**, use it once the screen is available again.
 
 **Native snapping limitation:** with experimental snapping Off, Windows+Left/Right can leave the former hidden-taskbar strip, and an already-maximized window can retain that reservation. Automatic correction of those native layouts remains disabled. The session opt-in above supplies separate half-window placement without promising full native Snap compatibility. Explicit taskbar-click moves, layouts and shortcut-minimize Undo retain their own rules. Earlier automatic-correction experiments remain historical validation.
 
 ## Focus Appearance
 
-The app has a compact header, quieter section tabs, squared settings cards, and coordinated controls. Five sections keep every existing setting available: Displays, Apps, Shortcuts, Appearance and Settings. Shortcuts groups window movement and Undo, directional focus, the layout picker, and app actions in one place. Binding buttons align beside their actions; status messages wrap underneath, growing for conflicts and shrinking when cleared. Pages scroll at smaller window sizes; Undo and the pause controls stay in the footer. Changes save immediately. An **ISOLATED TEST** badge and the window title identify a separate test profile; normal launch keeps the production title and Startup behavior.
+In **Appearance**, turn on **Focus frame** to outline the active window. Select **Focused** or **Thumbnail hover** to compare the two colors in the preview. You can also click the sample windows to change focus. The sample is drawn in the app and uses no desktop screenshots.
 
-In **Appearance**, use **Focus frame** and choose a **Frame style**. **Muted edge** keeps the neutral outer line and tinted inner line, two pixels thick at 100% display scaling. **Accent outline** uses one crisp pixel in the selected accent color at 100% scaling, with no gray band. Both scale with the display and follow the window's own corners. Frame style samples stay unlit so you can compare their edges; selecting lighting does not change those samples. The combined preview shows your frame style, lighting and color together. New profiles start with the frame on, Muted edge selected and lighting set to None. Existing saved Off remains off; old files without appearance preferences retain their released behavior. Opening the app does not rewrite that preference. Use Tab to reach the switch or a choice group, Space to toggle the frame, and arrow keys or Space to choose the frame style, lighting and colors; changes save immediately.
+- **Frame style** offers **Muted edge**, a neutral edge with a tinted inner line, and **Accent outline**, a single accent-colored line. At 100% scaling they are two pixels and one pixel wide respectively.
+- **Lighting** offers **None**, **Soft glow**, **Illuminated**, **Energy flow**, **Settle** and **Corners**. Energy flow travels along the edge. Settle emphasizes the initial drawing motion. Corners concentrates the light at the corners. Windows' reduced-animation and high-contrast preferences can limit these effects.
+- **Accent color** starts at Forest Green for a new profile. Hover over a swatch to preview, then click to save it. The app chooses a contrasting color for the thumbnail highlight.
+- **Custom color** opens with the **+** button. Use the picker or enter six hex digits, with or without the # sign. Check the active window in front and the hover color behind it. **Apply** or Enter saves the color. **Cancel** or Esc keeps your previous choice.
 
-**Accent color** starts with Forest Green in **Default** for new profiles. Compact tiles show a color square beside each name and wrap to the available space. Other swatches are grouped into **Warm** (Ruby, Rose, Coral, Peach, Blaze Orange, Amber), **Greens** (Teal, Mint, Lime, Olive), **Cool** (Sky, Cobalt, Lavender, Violet), and **Neutrals** (Sand, Slate). All existing shades and saved choices are retained, including the former Teal default. Your choice applies to Taskbar Select controls, Ghost Bar, search, the layout picker, focus frame, and live window and notification-area icons, and saves immediately. Windows may retain a cached icon for an existing pinned shortcut; the installed executable and shortcut artwork are unchanged. The groups share one selection; arrow keys follow their displayed order, and smaller windows scroll to every swatch.
+![A blue custom accent and its orange thumbnail hover color](images/appearance.png)
 
-**Frame lighting** offers **None**, **Soft glow**, **Illuminated**, and **Energy flow**. None keeps a clean outline. Soft glow adds a gentle halo while retaining that outline. Illuminated provides a brighter edge with a stronger, steady glow. Energy flow adds a traveling highlight and a colored tail; with Accent outline, the glow brightens locally as the highlight passes. The window interior stays transparent. Existing Subtle glow preferences use Soft glow; new profiles have no lighting by default. Light is clipped at display edges. Windows' reduced-animation preference makes Energy flow static; high contrast suppresses decorative lighting without clearing the saved choice. Turning **Focus frame** off removes the entire cue.
+Your accent also appears in Taskbar Select controls, Ghost Bar, search, the layout picker and the live tray icon. Windows may cache a pinned shortcut icon. Turning the frame off keeps the style, lighting and accent. Existing saved choices are preserved.
 
-The frame-style and lighting cards keep their descriptions and selected values visible when Focus frame is off. Turn the switch on to enable them again; your frame style, lighting and accent preferences are retained. Soft glow can add its halo to either frame style. With Accent outline, illuminated and flowing lighting retain the crisp accent-colored edge. Previews illustrate a synthetic window inside Taskbar Select and never capture the desktop or open an extra focus overlay. The previews are static, including the Energy flow example; the real Energy flow frame animates when Windows permits animation.
-
-The cue follows the focused eligible window and lets clicks reach the app. It hides while dragging or resizing, then fills from two sides over roughly 420 ms and settles into the chosen frame over another 180 ms. Rounded corners use smooth alpha edges; snapped and maximized windows use square corners. Windows' reduced-animation preference and high contrast show the complete frame immediately. It also hides during Pause all, Pause moves, fullscreen, minimization, native menus, Windows Start and Windows Search. Turning it off removes the cue immediately.
+The live frame follows eligible windows without taking clicks. It hides while dragging, resizing or minimizing and during fullscreen, native menus, Start, Search or a pause. Reduced animation shows the completed frame immediately.
 
 ## Optional Administrator Support
 
@@ -204,7 +248,7 @@ In-app installation is available only from the verified installed production app
 
 The updater reads published releases through anonymous GitHub access. A private repository is unavailable to it even if your signed-in browser can view that repository; draft releases are not offered as updates. While a build is being reviewed privately, use the reviewed Setup provided by the maintainer. The updater does not use your browser session, ask for a password or accept a GitHub token. See the release page for the exact public-feed and updater validation scope.
 
-See the [beta 22 testing scope](../TESTING.md) for current package and guided-upgrade qualification.
+See the [beta 23 testing scope](../TESTING.md) for current package and guided-upgrade qualification.
 
 ### Uninstall
 
@@ -228,9 +272,9 @@ A malformed journal is preserved as an `.invalid-*.bak` file. Native taskbar res
 
 ## Privacy and Diagnostics
 
-The app has no telemetry, analytics, advertising, background update polling or automatic installation. **Check for updates** deliberately makes unauthenticated HTTPS requests to GitHub's official release API. Choosing **Download update** also requests its checksum and installer from GitHub and the allowed release-asset service. No requests run at startup or periodically. No GitHub credentials or tokens are requested, stored or sent, and local settings, diagnostics, monitor information and window titles are not uploaded. Like other HTTPS connections, GitHub receives connection metadata such as your IP address and a generic updater user-agent. **Open GitHub repository** and **View releases on GitHub** open your browser, whose own sign-in and privacy settings are separate.
+The app has no telemetry, analytics, advertising, background update polling or automatic installation. **Check for updates** deliberately makes unauthenticated HTTPS requests to GitHub's official release API. Choosing **Download update** also requests its checksum and installer from GitHub and the allowed release-asset service. No requests run at startup or periodically. No GitHub credentials or tokens are requested, stored or sent, and local settings, diagnostics, monitor information and window titles are not uploaded. Like other HTTPS connections, GitHub receives connection metadata such as your IP address and a generic updater user-agent. **GitHub repository** and **View releases on GitHub** open your browser, whose own sign-in and privacy settings are separate.
 
-Settings and the recovery journal live under `%LOCALAPPDATA%\TaskbarSelect`. They can contain monitor identities, nicknames, and executable paths for excluded apps. The app picker scans running window identities only when opened or refreshed. Enabled Ghost Bars inspect window geometry for fullscreen suppression and read eligible window titles/app icons when deliberately revealed. Grouped previews use native Desktop Window Manager thumbnails while the chooser is open. Titles and icons stay in memory for the Ghost Bar session; the app does not save screenshots or create window-title logs.
+Settings and the recovery journal live under `%LOCALAPPDATA%\TaskbarSelect`. They can contain monitor identities, nicknames, and executable paths for excluded apps. The Apps page reads running window identities and uses the local installed-app catalog for search. Looking up an exclusion does not launch the app or send the query anywhere. Enabled Ghost Bars inspect window geometry for fullscreen suppression and read eligible window titles/app icons when deliberately revealed. Grouped previews use native Desktop Window Manager thumbnails while the chooser is open. Titles and icons stay in memory for the Ghost Bar session. The app does not save screenshots or create window-title logs.
 
 **Copy diagnostics** in Settings includes app/Windows version, startup and movement state, display models, sizes, positions, selection state, and taskbar counts. It omits raw monitor identities, nicknames, app names, and exclusion paths. Display models and layout can still identify your setup: review and redact all output and screenshots before sharing.
 

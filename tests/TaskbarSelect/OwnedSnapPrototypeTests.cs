@@ -59,10 +59,14 @@ namespace TaskbarSelect
                     // controller constructor, hook, window, timer or I/O runs.
                     var controller = (Controller)FormatterServices.GetUninitializedObject(typeof(Controller));
                     Set(controller, "DesktopRuntime", true); Set(controller, "enabled", true);
+                    controller.Settings = Settings.CreateFresh();
                     var allowed = typeof(Controller).GetProperty("OwnedSnapAllowed", BindingFlags.Instance | BindingFlags.NonPublic);
                     Check(!controller.OwnedSnapPrototypeEnabled && !(bool)allowed.GetValue(controller, null),
                         "Every fresh controller starts with snapping Off, profile=" + isolated);
                     Set(controller, "ownedSnapWanted", true);
+                    Check(!(bool)allowed.GetValue(controller, null),
+                        "A stale session opt-in cannot admit ordinary or administrator snapping while shortcuts are off, profile=" + isolated);
+                    controller.Settings.KeyboardShortcutsEnabled = true;
                     Check(controller.OwnedSnapPrototypeEnabled && (bool)allowed.GetValue(controller, null) &&
                         controller.OwnedSnapDiagnostic().Contains("On"),
                         "Production and isolated profiles share explicit session opt-in admission, profile=" + isolated);

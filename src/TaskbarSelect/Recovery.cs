@@ -21,9 +21,23 @@ namespace TaskbarSelect
     internal sealed class RecoveryResult
     {
         internal bool Success = true;
+        internal bool WorkAreaFailure, TaskbarFailure;
         internal int PendingWorkAreas;
         internal string PreservedJournal;
         internal readonly List<string> Messages = new List<string>();
+
+        // Keep any native errors and journal paths in the existing detailed
+        // report. Only describe the failed stage in the persistent UI.
+        internal string ExitProblem(bool waitingForDisplay)
+        {
+            if (WorkAreaFailure && waitingForDisplay)
+                return TaskbarFailure ? "Taskbars and work areas need recovery. Reconnect the missing display." :
+                    "Reconnect the missing display or check its identity to restore its work area.";
+            if (WorkAreaFailure && TaskbarFailure) return "Windows could not confirm the taskbars and work areas were restored.";
+            if (WorkAreaFailure) return "Windows could not confirm the saved work areas were restored.";
+            if (TaskbarFailure) return "Windows refused to restore a taskbar.";
+            return null;
+        }
     }
 
     internal static class Recovery
@@ -55,11 +69,13 @@ namespace TaskbarSelect
                     result.Messages.Add("Preserved the damaged recovery file at " + result.PreservedJournal +
                         ". Exact saved work areas were unavailable; no replacement geometry was guessed.");
                 } catch (Exception preserveError) {
+                    result.WorkAreaFailure = true;
                     result.Success = false;
                     result.Messages.Add("Could not preserve the damaged recovery file: " + preserveError.Message);
                 }
             }
             catch (Exception error) {
+                result.WorkAreaFailure = true;
                 result.Success = false;
                 result.Messages.Add("Could not restore saved work areas: " + error.Message);
             }
@@ -67,11 +83,13 @@ namespace TaskbarSelect
                 // The visible-taskbar recovery must not depend on reading or saving JSON.
                 try { restoreTaskbars(); }
                 catch (AggregateException error) {
+                    result.TaskbarFailure = true;
                     result.Success = false;
                     foreach (var failure in error.Flatten().InnerExceptions)
                         result.Messages.Add("Could not restore native taskbars: " + failure.Message);
                 }
                 catch (Exception error) {
+                    result.TaskbarFailure = true;
                     result.Success = false;
                     result.Messages.Add("Could not restore native taskbars: " + error.Message);
                 }

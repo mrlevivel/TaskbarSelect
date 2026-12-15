@@ -128,7 +128,7 @@ namespace TaskbarSelect
                 var rules = exclusions() ?? new List<AppRule>();
                 if (!String.Equals(request.Rules, RuleVersion(rules), StringComparison.Ordinal))
                     return "App exclusions changed. Placement was cancelled.";
-                if (AppCatalog.Matches(rules, request.AppKey)) return "This app is excluded from window movement.";
+                if (GhostAppCatalog.Excluded(rules, request.App)) return "This app is excluded from window movement.";
                 var displays = targets() ?? new List<Display>();
                 var matches = displays.Where(d => SameDestination(request.Destination, d)).ToList();
                 if (matches.Count != 1) return "The destination display changed or disconnected. Placement was cancelled.";

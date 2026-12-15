@@ -1,6 +1,6 @@
 #define AppName "Taskbar Select"
-#define AppVersion "1.0.0-beta.22"
-#define AppFileVersion "1.0.0.22"
+#define AppVersion "1.0.0-beta.23"
+#define AppFileVersion "1.0.0.23"
 #define AppPublisher "Taskbar Select contributors"
 #define AppExeName "TaskbarSelect.exe"
 #define RepoRoot AddBackslash(SourcePath) + ".."

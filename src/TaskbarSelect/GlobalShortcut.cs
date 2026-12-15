@@ -16,9 +16,32 @@ namespace TaskbarSelect
         [DllImport("user32.dll", SetLastError = true)] static extern bool RegisterHotKey(IntPtr window, int id, uint modifiers, uint key);
         [DllImport("user32.dll")] static extern bool UnregisterHotKey(IntPtr window, int id);
 
-        internal GlobalShortcut()
+        // The controller shares one registrar across fixed and hot-plugged
+        // bindings. Tests can model conflicts without claiming real keys.
+        internal interface IRegistrar
         {
-            CreateHandle(new CreateParams { Caption = "Taskbar Select shortcuts", Parent = new IntPtr(-3) });
+            void Register(GlobalShortcut owner, int id, Keys shortcut);
+            void Unregister(GlobalShortcut owner, int id);
+        }
+        sealed class WindowsRegistrar : IRegistrar
+        {
+            public void Register(GlobalShortcut owner, int id, Keys shortcut)
+            {
+                if (RegisterHotKey(owner.Handle, id, Modifiers(shortcut) | NoRepeat, (uint)(shortcut & Keys.KeyCode))) return;
+                int code = Marshal.GetLastWin32Error();
+                throw new InvalidOperationException(Format(shortcut) + (code == 1409 ? " is already registered by another app." : " could not be registered (Windows error " + code + ")."));
+            }
+            public void Unregister(GlobalShortcut owner, int id) { UnregisterHotKey(owner.Handle, id); }
+        }
+        static readonly IRegistrar windows = new WindowsRegistrar();
+        readonly IRegistrar registrar;
+        readonly Func<Keys, bool> canDispatch;
+        internal GlobalShortcut(IRegistrar registrar = null, Func<Keys, bool> canDispatch = null)
+        {
+            this.registrar = registrar ?? windows;
+            this.canDispatch = canDispatch;
+            if (registrar == null)
+                CreateHandle(new CreateParams { Caption = "Taskbar Select shortcuts", Parent = new IntPtr(-3) });
         }
         internal static Keys[] AvailableKeys()
         {
@@ -53,8 +76,12 @@ namespace TaskbarSelect
         internal static string Format(Keys shortcut)
         {
             if (shortcut == Keys.None) return "Off";
+            return FormatModifiers(shortcut) + KeyName(shortcut & Keys.KeyCode);
+        }
+        internal static string FormatModifiers(Keys shortcut)
+        {
             return ((shortcut & Keys.Control) != 0 ? "Ctrl + " : "") + ((shortcut & Keys.Alt) != 0 ? "Alt + " : "") +
-                ((shortcut & Keys.Shift) != 0 ? "Shift + " : "") + KeyName(shortcut & Keys.KeyCode);
+                ((shortcut & Keys.Shift) != 0 ? "Shift + " : "");
         }
         internal void Apply(Keys shortcut, Action commit)
         {
@@ -62,20 +89,18 @@ namespace TaskbarSelect
             if (shortcut == Current) { commit(); return; }
             int candidateId = shortcut == Keys.None ? 0 : nextId++;
             if (nextId > 0xBFFF) nextId = 1;
-            if (candidateId != 0 && !RegisterHotKey(Handle, candidateId, Modifiers(shortcut) | NoRepeat, (uint)(shortcut & Keys.KeyCode))) {
-                int code = Marshal.GetLastWin32Error();
-                throw new InvalidOperationException(Format(shortcut) + (code == 1409 ? " is already registered by another app." : " could not be registered (Windows error " + code + ")."));
-            }
+            if (candidateId != 0) registrar.Register(this, candidateId, shortcut);
             // Keep the old binding until persistence succeeds, including when disabling.
             try { commit(); }
-            catch { if (candidateId != 0) UnregisterHotKey(Handle, candidateId); throw; }
-            if (activeId != 0) UnregisterHotKey(Handle, activeId);
+            catch { if (candidateId != 0) registrar.Unregister(this, candidateId); throw; }
+            if (activeId != 0) registrar.Unregister(this, activeId);
             activeId = candidateId; Current = shortcut;
         }
         protected override void WndProc(ref Message message)
         {
             if (message.Msg == HotkeyMessage) {
-                if (MatchesMessage(activeId, Current, message.WParam, message.LParam) && Pressed != null) Pressed(this, EventArgs.Empty);
+                if (MatchesMessage(activeId, Current, message.WParam, message.LParam) &&
+                    (canDispatch == null || canDispatch(Current)) && Pressed != null) Pressed(this, EventArgs.Empty);
                 return;
             }
             base.WndProc(ref message);
@@ -88,7 +113,7 @@ namespace TaskbarSelect
         }
         public void Dispose()
         {
-            if (activeId != 0) UnregisterHotKey(Handle, activeId);
+            if (activeId != 0) registrar.Unregister(this, activeId);
             activeId = 0; Current = Keys.None;
             if (Handle != IntPtr.Zero) DestroyHandle();
         }

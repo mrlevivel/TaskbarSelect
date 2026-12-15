@@ -50,6 +50,19 @@ namespace TaskbarSelect
             if (visual != null) visual.ReservedPinCorner = reservePinCorner;
             return visual;
         }
+        internal static FocusIndicatorVisual ColorPreviewFrame(FocusIndicatorVisual visual, string preset)
+        {
+            if (visual == null) return null;
+            var accent = FocusAppearance.Hover(preset, visual.Dark);
+            visual.AccentColor = accent;
+            if (!visual.GlowColor.IsEmpty) visual.GlowColor = Color.FromArgb(visual.GlowColor.A, accent);
+            // A muted frame keeps its neutral rim. Its inner stroke must be
+            // recognizable even when the glow is off or motion is reduced.
+            visual.Inner = accent;
+            if (visual.Finish == FocusFrameFinish.AccentOutline) visual.Outer = accent;
+            return visual;
+        }
+
         internal static FocusIndicatorVisual CreatePinRail(FocusIndicatorTarget target, bool focused, bool dark, FocusIndicatorVisual focusVisual = null)
         {
             var visual = CreateCore(target, FocusIndicatorMode.InsetEdge, "Forest Green", dark,
@@ -114,7 +127,7 @@ namespace TaskbarSelect
                 (mode != FocusIndicatorMode.MutedFrame && mode != FocusIndicatorMode.InsetEdge)) return null;
             int dpi = Math.Max(96, Math.Min(768, target.Dpi));
             bool accentOutline = finish == FocusFrameFinish.AccentOutline;
-            bool premium = lighting == FocusLightingMode.Illuminated || lighting == FocusLightingMode.EnergyFlow;
+            bool premium = FocusAppearance.UsesLightingRenderer(lighting);
             if (!padding && !premium) lighting = FocusLightingMode.None;
             bool glow = lighting != FocusLightingMode.None;
             // Soft glow is deliberately visible beyond the two-pixel frame,
@@ -696,7 +709,8 @@ namespace TaskbarSelect
         long renderedAt;
         bool sampledRender;
         IntPtr markedFocusTarget;
-        double renderedProgress = -1, renderedPhase = -1, renderedStrength = -1, lastFrameMilliseconds;
+        double renderedProgress = -1, renderedStrength = -1, lastFrameMilliseconds;
+        double renderedPhase = -1;
         [DllImport("user32.dll", SetLastError = true)] static extern bool SetWindowPos(IntPtr window, IntPtr after, int x, int y, int width, int height, uint flags);
         [DllImport("user32.dll")] static extern bool ShowWindow(IntPtr window, int command);
         [DllImport("user32.dll")] static extern bool ValidateRect(IntPtr window, IntPtr rectangle);
@@ -803,7 +817,7 @@ namespace TaskbarSelect
             bool firstShow = visual == null;
             long sampled = now();
             double progress = recoloringPreview ? renderedProgress : firstShow ? 0 : motion.Value(sampled);
-            double phase = recoloringPreview ? renderedPhase : firstShow ? 0 : Phase(next, sampled);
+            double phase = recoloringPreview ? renderedPhase : firstShow ? 0 : PhaseAt(next, sampled);
             double strength = recoloringPreview ? renderedStrength : firstShow ? 0 : motion.Strength;
             if (ShouldRender(next, changed, progress, phase, strength, sampled)) {
                 FocusIndicatorLightingRenderer nextRenderer = null;
@@ -818,17 +832,15 @@ namespace TaskbarSelect
                     }
                     // Building the immutable perimeter cache can take longer
                     // than one reveal frame on a large window. Begin the shown
-                    // timeline after that hidden work so the complete reveal
-                    // reveal remains available instead of being spent caching.
+                    // timeline after that hidden work to preserve the full reveal.
                     if (firstShow) {
-                        sampled = now(); motion.Show(sampled, reveal: !next.RevealedPhase.HasValue);
-                        flow.Show(sampled, next.RevealedPhase.GetValueOrDefault());
-                        progress = motion.Value(sampled); phase = Phase(next, sampled);
+                        sampled = now(); motion.Show(sampled, !next.RevealedPhase.HasValue, next.Lighting);
+                        flow.Show(sampled, next.RevealedPhase);
+                        progress = motion.Value(sampled); phase = PhaseAt(next, sampled);
                         strength = motion.Strength;
                     }
                     var cost = Stopwatch.StartNew();
-                    nextPixels = nextRenderer == null ? FocusIndicatorPaint.Render(next, progress, phase, strength) : nextRenderer.Render(progress, phase, strength);
-                    ownedPixels = nextRenderer == null;
+                    nextPixels = PaintFrame(next, nextRenderer, changed, progress, phase, strength, out ownedPixels);
                     ClearFixture(nextPixels);
                     if (Handle == IntPtr.Zero) {
                         CreateHandle(new CreateParams { Caption = "Taskbar Select focus indicator",
@@ -869,7 +881,6 @@ namespace TaskbarSelect
                         if (oldRenderer != null) Retire(oldRenderer); else if (oldPixels != null) Retire(oldPixels);
                     } else if (oldRenderer == null && oldPixels != null && !Object.ReferenceEquals(oldPixels, pixels)) Retire(oldPixels);
                     if (oldRegion != null) Retire(oldRegion);
-                    if (!Premium(next) && staging != null) { Retire(staging); staging = null; }
                 } catch (Exception) {
                     // A callback may commit a replacement while this obsolete
                     // upload subsequently reports failure. Only the current
@@ -914,14 +925,15 @@ namespace TaskbarSelect
                 if (!OwnsPublication(frame, revision)) return;
                 var identity = Verify(frame);
                 long sampled = now();
-                double progress = motion.Value(sampled), phase = Phase(frame, sampled);
+                double progress = motion.Value(sampled);
+                double phase = PhaseAt(frame, sampled);
                 double strength = motion.Strength;
                 if (ShouldRender(frame, false, progress, phase, strength, sampled)) {
-                    Bitmap nextPixels = null; bool ownsPixels = lightingRenderer == null;
+                    Bitmap nextPixels = null; bool ownsPixels = false;
                     paintingDepth++;
                     try {
                         var cost = Stopwatch.StartNew();
-                        nextPixels = ownsPixels ? FocusIndicatorPaint.Render(frame, progress, phase, strength) : lightingRenderer.Render(progress, phase, strength);
+                        nextPixels = PaintFrame(frame, lightingRenderer, false, progress, phase, strength, out ownsPixels);
                         ClearFixture(nextPixels);
                         Verify(frame);
                         if (!current(frame)) { if (OwnsPublication(frame, revision)) StopAnimation(null); return; }
@@ -950,16 +962,24 @@ namespace TaskbarSelect
         }
         bool OwnsPublication(FocusIndicatorVisual frame, int revision)
         { return !disposed && revision == publicationRevision && Object.ReferenceEquals(visual, frame); }
+        Bitmap PaintFrame(FocusIndicatorVisual frame, FocusIndicatorLightingRenderer renderer, bool changed,
+            double progress, double phase, double strength, out bool ownsPixels)
+        {
+            ownsPixels = false;
+            if (renderer != null) return renderer.Render(progress, phase, strength);
+            // The visible layer has its own copy. Repaint only our own unlit
+            // buffer, never an outer publication's pixels during a callback.
+            if (!changed && paintingDepth == 1 && pixels != null && !frame.PinRail && !frame.PinCorner)
+                return FocusIndicatorPaint.RenderReuse(frame, progress, strength, pixels);
+            ownsPixels = true;
+            return FocusIndicatorPaint.Render(frame, progress, phase, strength);
+        }
         static bool Premium(FocusIndicatorVisual value)
-        { return value != null && (value.Lighting == FocusLightingMode.Illuminated || value.Lighting == FocusLightingMode.EnergyFlow); }
+        { return FocusIndicatorPaint.Premium(value); }
         bool Allowed()
         { try { return animationsAllowed(); } catch (Exception) { return false; } }
-        double Phase(FocusIndicatorVisual value, long sampled)
-        {
-            bool energy = value.Lighting == FocusLightingMode.EnergyFlow;
-            if (energy && !Allowed()) { flow.Reset(sampled); return 0; }
-            return flow.Value(sampled, energy);
-        }
+        double PhaseAt(FocusIndicatorVisual value, long sampled)
+        { return flow.Sample(sampled, value.Lighting, !FocusAppearance.Travels(value.Lighting) || Allowed()); }
         void ClearFixture(Bitmap image)
         {
             if (invisibleFixture) using (Graphics graphics = Graphics.FromImage(image)) {
@@ -969,14 +989,20 @@ namespace TaskbarSelect
         bool Upload(IntPtr window, Bitmap image, FocusIndicatorVisual value)
         {
             if (upload != null) return upload(window, image, value.Bounds.Location);
-            if (!Premium(value)) return ShelfPaint.PresentLayered(window, image, value.Bounds.Location);
+            // A nested publication cannot resize or repaint the native DIB
+            // while UpdateLayeredWindow is still using it on the outer call.
+            if (paintingDepth > 1 || (!Premium(value) && (value.PinRail || value.PinCorner || (!motion.Active && staging == null))))
+                return ShelfPaint.PresentLayered(window, image, value.Bounds.Location);
             if (staging == null) staging = new LayeredUpload();
             return staging.Present(window, image, value);
         }
         void Schedule(FocusIndicatorVisual value)
         {
             if (disposed) return;
-            bool flowing = flow.Active && value.Lighting == FocusLightingMode.EnergyFlow;
+            // Static frames need no second window-sized buffer after the reveal.
+            if (!motion.Active && staging != null && (!Premium(value) ||
+                value.Lighting == FocusLightingMode.Settle || value.Lighting == FocusLightingMode.Corners)) { Retire(staging); staging = null; }
+            bool flowing = flow.Active && FocusAppearance.Travels(value.Lighting);
             // A short reveal has its own cadence; the conservative continuous
             // Energy budget resumes after its taper has settled.
             animationTimer.Interval = motion.Active ? 16 : flowing ? FlowInterval(value.Bounds.Size, lastFrameMilliseconds) : 16;
@@ -990,7 +1016,7 @@ namespace TaskbarSelect
             // immediately; only an unchanged phase-only update is rate limited.
             if (changed || progress != renderedProgress || strength != renderedStrength) return true;
             if (phase == renderedPhase) return false;
-            if (!flow.Active || value.Lighting != FocusLightingMode.EnergyFlow) return true;
+            if (!flow.Active || !FocusAppearance.Travels(value.Lighting)) return true;
             return !sampledRender || FrameDue(sampled, renderedAt, FlowInterval(value.Bounds.Size, lastFrameMilliseconds));
         }
         void RecordRender(long sampled)
@@ -1088,16 +1114,21 @@ namespace TaskbarSelect
                 throw new Win32Exception(Marshal.GetLastWin32Error(), "Focus indicator z-order unavailable.");
             // UpdateLayeredWindow already committed position, size and pixels
             // together. This call only changes z-order and visible state.
+            const uint noZOrder = 4;
             IntPtr previous = GetWindow(target, 3); uint flags = 0x10 | 0x40 | 0x200 | 1 | 2;
             if (corner) {
                 bool keep;
                 if (!TryPinCornerStack(target, Handle, delegate(IntPtr window) { return GetWindow(window, 3); },
                     lowerFocusOverlay, out previous, out keep)) throw new FocusIndicatorGeometryChangedException();
-                if (keep) flags |= 4;
+                if (keep) flags |= noZOrder;
             } else {
-                if (previous == Handle) flags |= 4;
+                if (previous == Handle) flags |= noZOrder;
                 else if (previous == IntPtr.Zero || (!targetTopmost && (ExtendedStyle(previous) & Topmost) != 0)) previous = IntPtr.Zero;
             }
+            // UpdateLayeredWindow already positioned these pixels. If the
+            // visible overlay is still at the correct depth, even during an
+            // animation there is no remaining state to send to Windows.
+            if ((flags & noZOrder) != 0 && Native.IsWindowVisible(Handle)) return;
             if (!SetWindowPos(Handle, previous, bounds.X, bounds.Y, bounds.Width, bounds.Height, flags))
                 throw new Win32Exception(Marshal.GetLastWin32Error(), "Focus indicator positioning unavailable.");
         }
@@ -1134,12 +1165,17 @@ namespace TaskbarSelect
             internal bool Visible { get; private set; }
             internal bool Active { get; private set; }
             internal double Phase { get { return ticks / (double)LapMilliseconds; } }
-            internal void Show(long now, double phase = 0)
+            internal void Show(long now, double? phase = null)
             {
                 if (Visible) return;
                 Visible = true; latest = now;
-                ticks = phase > 0 && phase < 1 ? (ulong)Math.Round(phase * LapMilliseconds) % LapMilliseconds : 0;
+                ticks = (ulong)Math.Round(FocusIndicatorLightingRenderer.NormalizePhase(phase.GetValueOrDefault()) * LapMilliseconds) % LapMilliseconds;
                 Active = false;
+            }
+            internal double Sample(long now, FocusLightingMode mode, bool allowed)
+            {
+                if (FocusAppearance.Travels(mode) && !allowed) { Reset(now); return 0; }
+                return Value(now, FocusAppearance.Travels(mode));
             }
             internal double Value(long now, bool running)
             {
@@ -1158,7 +1194,7 @@ namespace TaskbarSelect
             { Visible = Active = false; latest = 0; ticks = 0; }
         }
 
-        // A premium frame changes only a narrow perimeter. Keep its native DIB
+        // An animated frame changes only a narrow perimeter. Keep its native DIB
         // and copy that band on each tick instead of allocating/copying a 4K
         // transparent client body every time. Nothing is drawn to the target.
         internal sealed class LayeredUpload : IDisposable
@@ -1226,7 +1262,8 @@ namespace TaskbarSelect
                 if (dc == IntPtr.Zero || dib == IntPtr.Zero || bits == IntPtr.Zero) { Release(); return false; }
                 previous = SelectObject(dc, dib);
                 if (!ShelfPaint.ValidSelection(previous)) { previous = IntPtr.Zero; Release(); return false; }
-                row = new byte[next.Width * 4]; Allocations++; Clear(); return true;
+                // Stage clears the fresh DIB because Release reset its geometry.
+                row = new byte[next.Width * 4]; Allocations++; return true;
             }
             void Clear()
             {

@@ -68,6 +68,65 @@ namespace TaskbarSelect
             internal NativePreviewSelection NativeSelection;
             internal NativeThumbnailLeftSelection MinimizedThumbnail;
             internal NativeTaskbarHandoff NativeHandoff;
+            internal OrdinaryRestoreRelease? OrdinaryRelease;
+            internal OrdinaryRestoreSelection OrdinaryRestore;
+        }
+
+        internal struct OrdinaryRestoreRelease
+        {
+            internal Point Position;
+            internal uint Time;
+        }
+
+        internal sealed class OrdinaryRestoreSelection
+        {
+            internal readonly TaskbarTargets.Target Target;
+            internal readonly IntPtr Source;
+            internal readonly long ProcessStarted;
+            readonly uint activationTime;
+            bool foregroundChanged;
+
+            internal OrdinaryRestoreSelection(TaskbarTargets.Target target, IntPtr source, long processStarted, uint activationTime)
+            { Target = target; Source = source; ProcessStarted = processStarted; this.activationTime = activationTime; }
+
+            internal void ObserveForeground(IntPtr foreground, uint time)
+            {
+                if (foreground != IntPtr.Zero && foreground != Target.Window && unchecked((int)(time - activationTime)) >= 0)
+                    foregroundChanged = true;
+            }
+
+            internal bool ForegroundIsCurrent(IntPtr foreground)
+            { return !foregroundChanged && foreground == Target.Window; }
+
+            internal static bool Fresh(Click candidate, uint activationTime, uint nowTick, DateTime now)
+            {
+                var release = candidate.OrdinaryRelease;
+                return release.HasValue && ClickHasSettled(candidate.ReleasedAt, now) && candidate.ReleasedAt >= candidate.Time &&
+                    now - candidate.ReleasedAt <= TimeSpan.FromMilliseconds(TaskbarNativeSelection.GestureMilliseconds) &&
+                    TaskbarNativeSelection.IsFreshEvent(candidate.NativeDownTime, release.Value.Time, nowTick) &&
+                    TaskbarNativeSelection.IsFreshEvent(release.Value.Time, activationTime, nowTick);
+            }
+
+            internal bool Fresh(Click candidate, uint nowTick, DateTime now)
+            { return Fresh(candidate, activationTime, nowTick, now); }
+
+            internal static bool MatchesButton(Click candidate, TaskbarTargets.Target target, IntPtr window, DateTime now)
+            {
+                if (candidate.PreviewOnly || candidate.Grouped || candidate.SelectionStarted || !candidate.NativeGesture ||
+                    candidate.Taskbar == IntPtr.Zero || candidate.TargetMonitor == IntPtr.Zero || candidate.PriorWindow == window ||
+                    window == IntPtr.Zero || target == null || target.Window != window || target.Process == 0 ||
+                    target.NeedsNativeSelection || target.ShellOnly || target.Taskbar != candidate.Taskbar || target.Button == null ||
+                    target.Button.Grouped || !String.Equals(candidate.AppId, target.Button.AppId, StringComparison.OrdinalIgnoreCase) ||
+                    !candidate.OrdinaryRelease.HasValue || !Contains(target.Button.ButtonBounds, candidate.Position) ||
+                    !Contains(target.Button.ButtonBounds, candidate.OrdinaryRelease.Value.Position) ||
+                    target.Captured < candidate.Time || target.Captured > now ||
+                    candidate.Verification == null || !candidate.Verification.Complete || candidate.Verification.Result != target ||
+                    (candidate.Origin != null && !TaskbarTargets.SameButton(candidate.Origin, target)) ||
+                    target.Windows == null || target.Windows.Length != 1) return false;
+                var identity = target.Windows[0];
+                return identity != null && identity.Window == window && identity.Process == target.Process &&
+                    !identity.NeedsNativeSelection && !identity.ShellOnly;
+            }
         }
 
         [DllImport("user32.dll", SetLastError = true)] static extern IntPtr SetWindowsHookEx(int id, MouseHook callback, IntPtr module, uint thread);
@@ -120,7 +179,7 @@ namespace TaskbarSelect
         uint activatedNativeTime;
         DateTime activatedAt;
         Click click;
-        IntPtr taskbarMovingWindow;
+        IntPtr movingWindow;
         readonly TaskbarTargets targets;
         readonly Func<Point, Point, bool, bool> replayInput;
         readonly Func<IntPtr> foregroundWindow;
@@ -238,9 +297,10 @@ namespace TaskbarSelect
         internal bool ScaleWindowSizeToMonitor
         {
             get { return scaleWindowSizeToMonitor; }
-            set { if (scaleWindowSizeToMonitor != value) { lastMove = null; if (movement.Busy) CancelPending(); } scaleWindowSizeToMonitor = value; }
+            set { if (scaleWindowSizeToMonitor != value) { returns.Clear(); if (movement.Busy) CancelPending(); } scaleWindowSizeToMonitor = value; }
         }
-        ReturnPlacement lastMove;
+        readonly ReturnPlacements returns = new ReturnPlacements();
+        internal ReturnPlacement ReturnFor(IntPtr window) { return returns.Find(window); }
         readonly WindowHistory history = new WindowHistory();
         readonly MinimizeActionGate minimizeAction = new MinimizeActionGate();
         internal readonly ShelfMinimizeRegistry ShelfMinimizes = new ShelfMinimizeRegistry();
@@ -263,9 +323,9 @@ namespace TaskbarSelect
         internal bool RememberMinimized(WindowHistory.Entry entry)
         {
             if (disposed || movement.Busy || !history.RememberMinimized(entry)) return false;
-            // A minimize separates two move gestures; older chronological Undo
-            // entries remain, while immediate taskbar-return memory expires.
-            lastMove = null;
+            // Keep-size memory is immediate only. Relative moves revalidate
+            // the normal restore rectangle before continuing after minimize.
+            if (!ScaleWindowSizeToMonitor) returns.Clear();
             return true;
         }
         readonly WindowMoveCoordinator movement = new WindowMoveCoordinator();
@@ -294,7 +354,7 @@ namespace TaskbarSelect
             if (movement.Busy) { pendingUndo = true; CancelPending(); return false; }
             StopProcessing();
             fullscreenObservation.Stop(); observedFullscreen = null;
-            lastMove = null;
+            returns.Clear();
             if (!BeginMovement(false, true)) return false;
             try {
                 bool result = history.Undo(BoundedPosition, BoundedPlacement, TrackMovementBefore);
@@ -306,209 +366,6 @@ namespace TaskbarSelect
                 LastStatus = "Undo stopped; the saved position is available to retry";
                 return false;
             } finally { EndMovement(); }
-        }
-        bool BeginMovement(bool shelf, bool undo)
-        {
-            if (disposed || !ActionAllowed || minimizeAction.Pending || !movement.TryEnter()) return false;
-            NotifyControllerActionStarting();
-            shelfMovement = shelf; undoMovement = undo;
-            movementInterrupted = movementRemembered = movementMayHaveChanged = movementKnownFailure = false;
-            preserveMoveStatus = false;
-            movementBefore = null;
-            movementTopology = false;
-            movementForeground = foregroundWindow();
-            movementForegroundEstablished = movementForeground != IntPtr.Zero;
-            movementModifiers = MoveApi.Modifiers();
-            movementRules = ExcludedApps;
-            movementRuleKeys.Clear();
-            foreach (var rule in ExcludedApps) movementRuleKeys.Add(rule == null ? null : rule.Key);
-            return true;
-        }
-        internal enum MovementValidityReason
-        { None, MovementLifetime, Disposed, ExclusionIdentity, NewModifier, ExclusionRules, MonitorTopology, WindowIdentity, Foreground, OwnedSnapGuard }
-        int lastValidityReason;
-        int AdministratorSupport.IValidityDiagnostic.LastValidityReason { get { return lastValidityReason; } }
-        bool InvalidMovement(MovementValidityReason reason)
-        { lastValidityReason = (int)reason; return false; }
-        bool MovementCurrent()
-        {
-            lastValidityReason = 0;
-            if (!movement.Current) return InvalidMovement(MovementValidityReason.MovementLifetime);
-            if (disposed || !ActionAllowed) return InvalidMovement(MovementValidityReason.Disposed);
-            if (ownedMovementGuard != null && !OwnedSnapMovementGeometry.GuardCurrent(ownedMovementGuard))
-                return InvalidMovement(MovementValidityReason.OwnedSnapGuard);
-            if (!Object.ReferenceEquals(movementRules, ExcludedApps)) return InvalidMovement(MovementValidityReason.ExclusionIdentity);
-            int modifiers = MoveApi.Modifiers();
-            if ((modifiers & ~movementModifiers) != 0) return InvalidMovement(MovementValidityReason.NewModifier);
-            movementModifiers &= modifiers;
-            if (movementRuleKeys.Count != ExcludedApps.Count) return InvalidMovement(MovementValidityReason.ExclusionRules);
-            for (int i = 0; i < movementRuleKeys.Count; i++)
-                if (movementRuleKeys[i] != (ExcludedApps[i] == null ? null : ExcludedApps[i].Key)) return InvalidMovement(MovementValidityReason.ExclusionRules);
-            Native.MonitorInfo sourceNow, destinationNow;
-            if (movementTopology && (!Native.TryMonitor(movementSource.Device, out sourceNow) ||
-                !ReturnPlacement.SameMonitor(movementSource, sourceNow) ||
-                !Native.TryMonitor(movementDestination.Device, out destinationNow) ||
-                !ReturnPlacement.SameMonitor(movementDestination, destinationNow))) return InvalidMovement(MovementValidityReason.MonitorTopology);
-            if (movementBefore == null) return true;
-            uint pid;
-            if (!Native.IsWindow(movementBefore.Window) || Native.GetWindowThreadProcessId(movementBefore.Window, out pid) == 0 || pid != movementBefore.Process) return InvalidMovement(MovementValidityReason.WindowIdentity);
-            IntPtr current = foregroundWindow();
-            // Minimizing a foreground window can briefly leave no foreground HWND.
-            // Capture its first stable replacement once, then fence later changes.
-            if (!movementForegroundEstablished && current != IntPtr.Zero) {
-                movementForeground = current; movementForegroundEstablished = true;
-            }
-            if (current == IntPtr.Zero || current == movementForeground || current == movementBefore.Window) return true;
-            return InvalidMovement(MovementValidityReason.Foreground);
-        }
-        void TrackMovementBefore(WindowHistory.Entry entry)
-        {
-            movementBefore = entry; movementSource = entry.Monitor;
-            movementDestination = new Native.MonitorInfo { Size = Marshal.SizeOf(typeof(Native.MonitorInfo)) };
-            movementTopology = true;
-            if (!Native.GetMonitorInfo(Native.MonitorFromWindow(entry.Window, MonitorDefaultNearest), ref movementDestination)) movement.Cancel();
-        }
-        void EnsureMovementCurrent()
-        {
-            if (!MovementCurrent()) {
-                movementInterrupted = true;
-                if (!disposed) LastStatus = movement.Expired ? "Window move timed out; no further move was queued" : "Window move cancelled";
-                throw new MovementInterruptedException();
-            }
-        }
-        void EndMovement()
-        {
-            // A killed caller can have changed geometry before its native call returned.
-            // Keep the pre-move state once, even when the final result is indeterminate.
-            if (!undoMovement && movementMayHaveChanged && !movementRemembered && movementBefore != null &&
-                (!movementKnownFailure || !UnchangedAfterFailure())) {
-                history.Remember(movementBefore); lastMove = null;
-            }
-            movement.Exit();
-            if (pendingUndo && !disposed) { pendingUndo = false; Undo(); movementInterrupted = true; }
-        }
-        bool UnchangedAfterFailure()
-        {
-            try {
-                if (movementBefore.FullscreenBounds.HasValue) {
-                    Native.Rect actual;
-                    if (!Native.GetWindowRect(movementBefore.Window, out actual) || !AreaPolicy.Equal(actual, movementBefore.FullscreenBounds.Value)) return false;
-                }
-                var current = WindowHistory.Capture(movementBefore.Window);
-                return current != null && current.Process == movementBefore.Process && current.ProcessStarted == movementBefore.ProcessStarted &&
-                    current.IsNormal == movementBefore.IsNormal && current.Placement.ShowCommand == movementBefore.Placement.ShowCommand &&
-                    current.Placement.Flags == movementBefore.Placement.Flags &&
-                    AreaPolicy.Equal(current.Placement.NormalPosition, movementBefore.Placement.NormalPosition) &&
-                    ReturnPlacement.SameMonitor(current.Monitor, movementBefore.Monitor) &&
-                    current.ArrangedBounds.HasValue == movementBefore.ArrangedBounds.HasValue &&
-                    (!current.ArrangedBounds.HasValue || AreaPolicy.Equal(current.ArrangedBounds.Value, movementBefore.ArrangedBounds.Value));
-            } catch (Exception) { return false; }
-        }
-        bool AcceptNativeResult(WindowMoveWorker.Result result, bool geometry = true)
-        {
-            if (geometry) movementMayHaveChanged |= result.MutationAttempted;
-            movementKnownFailure = result.Outcome == WindowMoveWorker.Outcome.Failed && result.CallerExited;
-            if (result.Outcome == WindowMoveWorker.Outcome.TimedOut || result.Outcome == WindowMoveWorker.Outcome.Cancelled || !result.CallerExited) {
-                movementInterrupted = true;
-                LastStatus = result.Outcome == WindowMoveWorker.Outcome.TimedOut ?
-                    "Window move timed out; no further move was queued" : "Window move cancelled";
-                throw new MovementInterruptedException();
-            }
-            EnsureMovementCurrent();
-            return result.Outcome == WindowMoveWorker.Outcome.Success;
-        }
-        bool BoundedPosition(IntPtr window, IntPtr after, int x, int y, int width, int height, uint flags)
-        {
-            EnsureMovementCurrent();
-            return AcceptNativeResult(WindowMoveWorker.Position(window, movementBefore.Process, movementBefore.ProcessStarted,
-                x, y, width, height, flags, movement.Deadline, MovementCurrent));
-        }
-        bool BoundedPlacement(IntPtr window, ref WindowHistory.Placement placement)
-        {
-            EnsureMovementCurrent();
-            var form = SettingsForm.IsSettingsWindow(window) && IsIconic(window) ? Control.FromHandle(window) as SettingsForm : null;
-            if (form != null && !form.InvokeRequired && (placement.ShowCommand == 1 || placement.ShowCommand == 3 ||
-                placement.ShowCommand == 4 || placement.ShowCommand == 9)) {
-                Native.Rect bounds;
-                if (!FullscreenMovePolicy.TryRestoreBounds(placement.NormalPosition, undoMovement ? movementSource : movementDestination,
-                    false, out bounds)) return false;
-                // WinForms reapplies its own bounds during restore. Keep them in sync
-                // with Windows for both a move and an Undo of a re-minimized window.
-                var previous = form.RestoreBounds;
-                form.Bounds = System.Drawing.Rectangle.FromLTRB(bounds.Left, bounds.Top, bounds.Right, bounds.Bottom);
-                var restore = placement;
-                // The move requests focus after landing. Avoid a second activation
-                // half-way through a normal restore.
-                if (!undoMovement && restore.ShowCommand == 1) restore.ShowCommand = 4;
-                try { return WindowHistory.SetWindowPlacement(window, ref restore); }
-                finally { if (SettingsForm.IsSettingsWindow(window) && IsIconic(window)) form.Bounds = previous; }
-            }
-            return AcceptNativeResult(WindowMoveWorker.Placement(window, movementBefore.Process, movementBefore.ProcessStarted,
-                placement, movement.Deadline, MovementCurrent));
-        }
-        bool PositionWindow(IntPtr window, IntPtr after, int x, int y, int width, int height, uint flags)
-        {
-            EnsureMovementCurrent();
-            bool result = MoveApi.Position(window, after, x, y, width, height, flags);
-            movementMayHaveChanged |= result;
-            EnsureMovementCurrent();
-            return result;
-        }
-        bool PlaceWindow(IntPtr window, ref WindowHistory.Placement placement)
-        {
-            EnsureMovementCurrent();
-            bool result = MoveApi.Placement(window, ref placement);
-            movementMayHaveChanged |= result;
-            EnsureMovementCurrent();
-            return result;
-        }
-        void SetMoveStatus(bool moved, string success, string failure)
-        {
-            if (!movementInterrupted && !disposed && observedFullscreen == null && !preserveMoveStatus) LastStatus = moved ? success : failure;
-            preserveMoveStatus = false;
-        }
-        static bool RestoredOnMonitor(IntPtr window, IntPtr monitor)
-        {
-            return monitor != IntPtr.Zero && IsWindowVisible(window) && !IsIconic(window) &&
-                Native.MonitorFromWindow(window, 0) == monitor;
-        }
-        bool FocusFromShelf(IntPtr window, IntPtr restoreMonitor = default(IntPtr))
-        {
-            if (!BeginMovement(true, false)) return false;
-            bool waitForRestore = restoreMonitor != IntPtr.Zero;
-            try {
-                movementBefore = MoveApi.Capture(window);
-                if (movementBefore == null) return false;
-                TrackMovementBefore(movementBefore);
-                while (waitForRestore && !RestoredOnMonitor(window, restoreMonitor)) {
-                    EnsureMovementCurrent();
-                    Application.DoEvents();
-                    EnsureMovementCurrent();
-                    System.Threading.Thread.Sleep(5);
-                }
-                return FocusWindow(window) && (!waitForRestore || RestoredOnMonitor(window, restoreMonitor));
-            } catch (MovementInterruptedException) {
-                if (waitForRestore && !disposed && movement.Expired)
-                    LastStatus = "Restore requested, but focus could not be confirmed";
-                return false;
-            }
-            finally { EndMovement(); }
-        }
-        bool FocusWindow(IntPtr window)
-        {
-            EnsureMovementCurrent();
-            if (MoveApi.Focus != null) { bool focused = MoveApi.Focus(window); EnsureMovementCurrent(); return focused; }
-            bool accepted = AcceptNativeResult(WindowMoveWorker.Foreground(window, movementBefore.Process,
-                movementBefore.ProcessStarted, movement.Deadline, MovementCurrent), false);
-            if (!accepted) return false;
-            // Cross-queue activation is asynchronous even after SetForegroundWindow
-            // returns. Observe completion inside the existing operation budget.
-            while (GetForegroundWindow() != window) {
-                EnsureMovementCurrent(); Application.DoEvents();
-                EnsureMovementCurrent(); System.Threading.Thread.Sleep(5);
-            }
-            EnsureMovementCurrent();
-            return true;
         }
         internal string LastStatus = "Ready";
         readonly bool injectedInputOnly;
@@ -585,458 +442,12 @@ namespace TaskbarSelect
             targets.CancelVerification(oldDirectProbe);
         }
 
-        static bool IsTaskbar(IntPtr window)
-        {
-            var name = new StringBuilder(128); GetClassName(window, name, name.Capacity);
-            return name.ToString() == "Shell_TrayWnd" || name.ToString() == "Shell_SecondaryTrayWnd";
-        }
-
-        internal event Action<System.Drawing.Point> PointerDown;
-        internal Func<Point, PreviewTester.HoverSnapshot> MainThumbnailCardAt;
-        internal Func<long> MainThumbnailInputVersion = () => 0;
-        void ObserveHookDown(MouseData input, bool left)
-        {
-            if (left) diagnosticGestureBegan = false;
-            IntPtr root = GetAncestor(WindowFromPoint(input.Position), GaRoot);
-            TaskbarHookRoot kind = TaskbarHookRoot.Missing;
-            if (root != IntPtr.Zero) {
-                var name = new StringBuilder(128); GetClassName(root, name, name.Capacity);
-                if (name.ToString() == "Shell_TrayWnd") kind = TaskbarHookRoot.Primary;
-                else if (name.ToString() == "Shell_SecondaryTrayWnd") kind = TaskbarHookRoot.Secondary;
-                else {
-                    uint process, shell;
-                    bool shellOwned = GetWindowThreadProcessId(root, out process) != 0 &&
-                        GetWindowThreadProcessId(Native.GetShellWindow(), out shell) != 0 && process != 0 && process == shell;
-                    kind = shellOwned ? (name.ToString() == "Progman" || name.ToString() == "WorkerW" ?
-                        TaskbarHookRoot.ShellDesktop : TaskbarHookRoot.ShellOther) : TaskbarHookRoot.App;
-                }
-            }
-            hookDiagnostics.Record(TaskbarNativeSelection.IsPhysicalPointer(input.Flags), left, kind, Stopwatch.GetTimestamp());
-            if (left && (kind == TaskbarHookRoot.Primary || kind == TaskbarHookRoot.Secondary)) {
-                gestureDiagnostics.Begin(kind == TaskbarHookRoot.Primary, false, TaskbarNativeSelection.IsPhysicalPointer(input.Flags),
-                    false, false, false, false, false, 0, null);
-                diagnosticGestureBegan = true;
-                if (movement.Busy || !Enabled) {
-                    gestureDiagnostics.Direct(movement.Busy ? TaskbarDirectDecision.Busy : TaskbarDirectDecision.Disabled);
-                    gestureDiagnostics.Complete(TaskbarGestureRoute.Cancelled, false, false);
-                }
-            }
-        }
-        void BeginTaskbarGesture(IntPtr taskbar, IntPtr monitor, TaskbarTargets.Target target, bool physical)
-        {
-            var name = new StringBuilder(128); GetClassName(taskbar, name, name.Capacity);
-            bool found = target != null;
-            bool currentProof = found && TaskManagerShellIdentity.ProofFreshAt(target.ShellProof, Stopwatch.GetTimestamp(), Stopwatch.Frequency);
-            int age = found ? (int)Math.Max(0, Math.Min(9999, (DateTime.UtcNow - target.Captured).TotalMilliseconds)) : 0;
-            if (!diagnosticGestureBegan) gestureDiagnostics.Begin(name.ToString() == "Shell_TrayWnd", false, physical,
-                false, false, false, false, false, 0, null);
-            gestureDiagnostics.Cache(found, found && target.NeedsNativeSelection, found && target.ShellProof != null,
-                currentProof, age, found ? target.Diagnostics : null);
-        }
-        void ObserveGestureProbe(TaskbarTargets.Probe probe)
-        {
-            if (probe == null || !probe.Complete) return;
-            var target = probe.Result;
-            gestureDiagnostics.Probe(probe.Diagnostics, target != null, target == null || target.Windows == null ? 0 : target.Windows.Length,
-                target != null && target.NeedsNativeSelection, target != null && target.ShellProof != null,
-                target != null && TaskManagerShellIdentity.ProofFreshAt(target.ShellProof, Stopwatch.GetTimestamp(), Stopwatch.Frequency));
-        }
-        IntPtr MouseEvent(int code, IntPtr message, IntPtr data)
-        {
-            if (disposed || code < 0) return CallNextHookEx(mouseHook, code, message, data);
-            MouseData input = (MouseData)Marshal.PtrToStructure(data, typeof(MouseData));
-            if (input.ExtraInfo == TaskbarInput.ReplayTag) return CallNextHookEx(mouseHook, code, message, data);
-            int pointerMessage = message.ToInt32();
-            if (pointerMessage >= LeftButtonDown && pointerMessage <= 0x020E) settingsRestoreGesture = null;
-            if (deferredClick != null) {
-                if (pointerMessage == LeftButtonDown || pointerMessage == 0x204 || pointerMessage == 0x207 || pointerMessage == 0x20B)
-                    AbortDeferredClick();
-                else if (pointerMessage == LeftButtonUp && !deferredClick.State.Released) {
-                    ReleaseDeferredClick(input);
-                    return new IntPtr(1);
-                } else if (pointerMessage == MouseMove && !deferredClick.State.Released &&
-                    (ModifiedClick() || TaskbarInput.IsDirectDrag(deferredClick.Origin, input.Position, deferredClick.DragThreshold))) {
-                    var pending = deferredClick; pending.End = input.Position;
-                    FinishDeferredClick(pending, pending.State.Abort(DeferredGeometryCurrent(pending)), false);
-                    return new IntPtr(1);
-                }
-            }
-            if (pointerMessage == LeftButtonDown || pointerMessage == 0x204 || pointerMessage == 0x207 || pointerMessage == 0x20B) {
-                ObserveHookDown(input, pointerMessage == LeftButtonDown);
-                var observer = PointerDown;
-                if (observer != null) try { observer(new System.Drawing.Point(input.Position.X, input.Position.Y)); } catch (Exception) { }
-            }
-            if (movement.Busy) {
-                int button = message.ToInt32();
-                if (button == LeftButtonDown || button == 0x204 || button == 0x207 || button == 0x20B) CancelPending();
-                return CallNextHookEx(mouseHook, code, message, data);
-            }
-            if (message.ToInt32() == 0x204 || message.ToInt32() == 0x207 || message.ToInt32() == 0x20B) StopProcessing();
-            if (click != null && click.MinimizedThumbnail != null && (pointerMessage == 0x20A || pointerMessage == 0x20E))
-                StopProcessing();
-            if (message.ToInt32() == MouseMove && directPress != null &&
-                TaskbarInput.IsDirectDrag(directOrigin, input.Position, directDragThreshold)) {
-                HandOffDrag(input.Position, false);
-                return new IntPtr(1);
-            }
-            if (code >= 0 && message.ToInt32() == LeftButtonUp && directPress != null) {
-                var pressed = directPress;
-                directEnd = input.Position;
-                if (TaskbarInput.IsDirectDrag(directOrigin, input.Position, directDragThreshold)) HandOffDrag(input.Position, true);
-                else CompleteDirectPress(Contains(pressed.Button.ButtonBounds, input.Position),
-                    TaskbarNativeSelection.IsPhysicalPointer(input.Flags), input.Time);
-                return new IntPtr(1);
-            }
-            if (Enabled && code >= 0 && message.ToInt32() == MouseMove) {
-                MouseData moved = (MouseData)Marshal.PtrToStructure(data, typeof(MouseData));
-                TrackHover(moved.Position);
-                if (click != null) {
-                    if (click.MinimizedThumbnail != null && click.ReleasedAt == DateTime.MinValue &&
-                        (ModifiedClick() || !InsideTrackedThumbnail(click, moved.Position))) StopProcessing();
-                    else if (!click.SelectionStarted && TaskbarInput.IsDrag(click.Position, moved.Position, SystemInformation.DragSize) &&
-                        (GetAsyncKeyState(1) & 0x8000) != 0) StopProcessing();
-                }
-            }
-            if (Enabled && code >= 0 && message.ToInt32() == LeftButtonUp && click != null) {
-                if (click.MinimizedThumbnail != null) {
-                    bool drift = TaskbarInput.IsDirectDrag(click.Position, input.Position, click.PreviewDragThreshold);
-                    bool validInput = TaskbarNativeSelection.IsPhysicalPointer(input.Flags) && !ModifiedClick() &&
-                        InsideTrackedThumbnail(click, input.Position) && (!drift || unchecked(input.Time - click.NativeDownTime) <= 250);
-                    var hit = validInput && MainThumbnailCardAt != null ? MainThumbnailCardAt(input.Position) : null;
-                    var pending = click;
-                    IntPtr releaseMonitor = MonitorFromPoint(input.Position, MonitorDefaultNearest);
-                    // Either hook may run first. Let the reader count this button-up
-                    // before recording the input version against which later input is checked.
-                    IntPtr next = CallNextHookEx(mouseHook, code, message, data);
-                    if (click != pending) return next;
-                    if (pending.MinimizedThumbnail.Release(hit, releaseMonitor, validInput, input.Time, MainThumbnailInputVersion())) {
-                        click.ReleasedAt = DateTime.UtcNow;
-                        var card = pending.MinimizedThumbnail.Card;
-                        ArmSettingsRestore(card.Window, card.Owner, card.Started, releaseMonitor, input);
-                        TraceGroupedQa("preview-minimized-card-released");
-                    } else {
-                        TraceGroupedQa("preview-minimized-card-release-rejected");
-                        StopProcessing();
-                    }
-                    return next;
-                }
-                bool samePopupRelease = false;
-                if (click.PreviewOnly) {
-                    bool modified = ModifiedClick();
-                    bool cancelled = IsPreviewReleaseCancelled(click.Position, input.Position, click.PreviewDragThreshold, modified);
-                    if (!modified && (cancelled ? IsWithinExplorerPreviewReleaseRadius(click.Position, input.Position, click.PreviewDpi) :
-                        click.NativeSelection != null && !click.NativeSelection.HasPopupProof)) {
-                        // Some Explorer versions activate the window without raising a popup
-                        // foreground event. Hit-testing the same popup can supply that context.
-                        IntPtr releaseLeaf = WindowFromPoint(input.Position);
-                        IntPtr releasePopup = PreviewAt(releaseLeaf, GetAncestor(releaseLeaf, GaRoot), input.Position);
-                        samePopupRelease = CanFollowExplorerPreviewRelease(modified,
-                            click.NativeGesture == TaskbarNativeSelection.IsPhysicalPointer(input.Flags), click.NativeDownTime, input.Time,
-                            click.Preview, releasePopup, click.TargetMonitor, MonitorFromPoint(input.Position, MonitorDefaultNearest));
-                        if (cancelled) {
-                            click.RequireExplorerPreviewSelection = samePopupRelease;
-                            cancelled = !samePopupRelease;
-                        }
-                    }
-                    if (!String.IsNullOrEmpty(groupedQaTracePath)) TraceGroupedQa("preview-up-arrived modified=" + modified + " cancelled=" + cancelled +
-                        " dx=" + Math.Min(999L, Math.Abs((long)input.Position.X - click.Position.X)) +
-                        " dy=" + Math.Min(999L, Math.Abs((long)input.Position.Y - click.Position.Y)) +
-                        " threshold=" + click.PreviewDragThreshold.Width + "x" + click.PreviewDragThreshold.Height +
-                        " explorer-selection=" + click.RequireExplorerPreviewSelection + " release-popup=" + samePopupRelease);
-                    if (cancelled) {
-                        StopProcessing();
-                        return CallNextHookEx(mouseHook, code, message, data);
-                    }
-                    click.PreviewReleasePoint = input.Position;
-                }
-                if (!click.PreviewOnly) ArmSettingsIconRestore(click, input);
-                click.ReleasedAt = DateTime.UtcNow;
-                if (click.NativeSelection != null) {
-                    click.NativeSelection.Release(input.Time, samePopupRelease);
-                    TraceGroupedQa("preview-up ticks=" + unchecked((int)(input.Time - click.NativeDownTime)));
-                }
-            }
-            if (Enabled && code >= 0 && message.ToInt32() == LeftButtonDown) {
-                if (ModifiedClick()) { StopProcessing(); return CallNextHookEx(mouseHook, code, message, data); }
-                MouseData mouse = (MouseData)Marshal.PtrToStructure(data, typeof(MouseData));
-                IntPtr leaf = WindowFromPoint(mouse.Position), root = GetAncestor(leaf, GaRoot);
-                IntPtr preview = PreviewAt(leaf, root, mouse.Position);
-                if (preview != IntPtr.Zero) {
-                    if (TryTrackMinimizedThumbnail(mouse, preview)) return CallNextHookEx(mouseHook, code, message, data);
-                    var now = DateTime.UtcNow;
-                    IntPtr monitor = MonitorFromPoint(mouse.Position, MonitorDefaultNearest);
-                    IntPtr foreground = GetForegroundWindow();
-                    if (foreground != preview) foreground = GetAncestor(foreground, GaRoot);
-                    var preceding = click;
-                    var groupProbe = foreground == preview && CanUseGroupButton(preceding, monitor, now) ? preceding.Verification : null;
-                    var origin = lastHoverTarget != null && now - lastHoverAt <= TimeSpan.FromSeconds(8) &&
-                        MonitorFromPoint(lastHoverPoint, MonitorDefaultNearest) == monitor ? lastHoverTarget : null;
-                    if (groupProbe != null && origin != null && origin.Taskbar == preceding.Taskbar &&
-                        origin.Button != null && Contains(origin.Button.ButtonBounds, preceding.Position) &&
-                        (!groupProbe.Complete || groupProbe.Result == null || TaskbarTargets.SameButton(origin, groupProbe.Result))) groupProbe = null;
-                    if (groupProbe != null) preceding.Verification = null;
-                    StopProcessing();
-                    if (origin == null && groupProbe == null) {
-                        TraceGroupedQa("preview-rejected-at-origin");
-                        return CallNextHookEx(mouseHook, code, message, data);
-                    }
-                    TraceGroupedQa(groupProbe == null ? "preview-accepted-hover" : "preview-accepted-group-click");
-                    TraceGroupedQa("preview-foreground-at-press=" + (foreground == preview));
-                    click = NewClick(mouse.Position);
-                    click.NativeGesture = TaskbarNativeSelection.IsPhysicalPointer(mouse.Flags); click.NativeDownTime = mouse.Time;
-                    click.Preview = preview;
-                    uint dpi;
-                    try { dpi = GetDpiForWindow(preview); } catch (EntryPointNotFoundException) { dpi = 96; }
-                    click.PreviewDpi = dpi;
-                    click.PreviewDragThreshold = TaskbarInput.DirectDragThreshold(SystemInformation.DragSize, dpi);
-                    click.NativeSelection = new NativePreviewSelection(preview, mouse.Time, foreground);
-                    if (groupProbe != null) {
-                        click.GroupButtonClick = preceding;
-                        click.PendingGroupOrigin = groupProbe;
-                    } else {
-                        click.Origin = origin;
-                        click.Verification = targets.VerifyPreview(origin, preview, mouse.Position);
-                    }
-                    click.SelectionStarted = true;
-                    click.SelectionTime = click.Time;
-                    click.PreviewTransition = true;
-                    click.PreviewOnly = true;
-                    activatedWindow = IntPtr.Zero;
-                    activatedAt = DateTime.MinValue;
-                    LastStatus = "Taskbar preview selection detected";
-                    timer.Start();
-                } else if (IsTaskbar(root)) {
-                    Native.Rect taskbarBounds;
-                    bool insideTaskbar = Native.GetWindowRect(root, out taskbarBounds) && Contains(taskbarBounds, mouse.Position);
-                    if (!insideTaskbar && click != null) {
-                        StopProcessing();
-                    } else if (insideTaskbar) {
-                        var target = targets.Find(root, mouse.Position);
-                        IntPtr monitor = MonitorFromPoint(mouse.Position, MonitorDefaultNearest);
-                        BeginTaskbarGesture(root, monitor, target, TaskbarNativeSelection.IsPhysicalPointer(mouse.Flags));
-                        if (TryStartDirectMove(target, monitor, mouse.Position,
-                            TaskbarNativeSelection.IsPhysicalPointer(mouse.Flags), mouse.Time)) {
-                            return new IntPtr(1);
-                        }
-                        if (TryStartDeferredClick(target, root, monitor, mouse.Position,
-                            TaskbarNativeSelection.IsPhysicalPointer(mouse.Flags), mouse.Time)) return new IntPtr(1);
-                        StopProcessing();
-                        click = NewClick(mouse.Position);
-                        gestureDiagnostics.DownContext(target != null && click.PriorWindow == target.Window && !click.PriorWasMinimized,
-                            target != null && click.PriorWindow == target.Window && click.PriorMonitor == monitor);
-                        click.NativeGesture = TaskbarNativeSelection.IsPhysicalPointer(mouse.Flags); click.NativeDownTime = mouse.Time;
-                        click.Taskbar = root;
-                        click.Origin = target;
-                        click.Verification = targets.Verify(root, mouse.Position);
-                        activatedWindow = IntPtr.Zero; activatedAt = DateTime.MinValue;
-                        LastStatus = "Taskbar click detected";
-                        TraceGroupedQa("button-down");
-                        timer.Start();
-                    }
-                } else if (click != null) {
-                    StopProcessing();
-                }
-            }
-            return CallNextHookEx(mouseHook, code, message, data);
-        }
-
-        void RememberHover(IntPtr taskbar, Point point)
-        {
-            var target = targets.Find(taskbar, point);
-            if (target == null) return;
-            lastHoverPoint = point; lastHoverAt = DateTime.UtcNow;
-            lastHoverTarget = target;
-        }
-
-        bool TryTrackMinimizedThumbnail(MouseData input, IntPtr preview)
-        {
-            if (MainThumbnailCardAt == null || !TaskbarNativeSelection.IsPhysicalPointer(input.Flags)) return false;
-            var card = MainThumbnailCardAt(input.Position);
-            if (card == null || card.Popup != preview || !IsIconic(card.Window) || !ThumbnailWindowIsCurrent(card)) return false;
-            IntPtr monitor = MonitorFromPoint(input.Position, MonitorDefaultNearest);
-            IntPtr source = Native.MonitorFromWindow(card.Window, MonitorDefaultNearest);
-            if (monitor == IntPtr.Zero || source == IntPtr.Zero || source == monitor) return false;
-
-            // Capture the exact card while Explorer still exposes it. Keep both
-            // packets native so Explorer can restore the selected window.
-            StopProcessing();
-            click = NewClick(input.Position);
-            click.TargetMonitor = monitor;
-            click.NativeDownTime = input.Time;
-            click.PreviewOnly = true;
-            click.SelectionStarted = true;
-            click.MinimizedThumbnail = new NativeThumbnailLeftSelection(card, monitor, input.Time);
-            uint dpi;
-            try { dpi = GetDpiForWindow(card.Popup); } catch (EntryPointNotFoundException) { dpi = 96; }
-            click.PreviewDpi = dpi;
-            click.PreviewDragThreshold = TaskbarInput.DirectDragThreshold(SystemInformation.DragSize, dpi);
-            activatedWindow = IntPtr.Zero;
-            activatedAt = DateTime.MinValue;
-            LastStatus = "Waiting for Windows to restore the selected preview";
-            TraceGroupedQa("preview-minimized-card-pressed");
-            timer.Start();
-            return true;
-        }
-
-        internal static bool InsideTrackedThumbnail(Click candidate, Point point)
-        {
-            return IsWithinExplorerPreviewReleaseRadius(candidate.Position, point, candidate.PreviewDpi) &&
-                NativeTaskbar.Inside(candidate.MinimizedThumbnail.Card.Body, new NativeTaskbar.Pixel { X = point.X, Y = point.Y });
-        }
-
-        static bool ThumbnailWindowIsCurrent(PreviewTester.HoverSnapshot card)
-        {
-            uint process;
-            return card.Owner != 0 && card.Thread != 0 && card.Started > 0 && IsWindowVisible(card.Window) &&
-                GetAncestor(card.Window, GaRoot) == card.Window &&
-                GetWindowThreadProcessId(card.Window, out process) == card.Thread && process == card.Owner &&
-                NativeProcessIdentity.Started(process) == card.Started;
-        }
-
-        sealed class SettingsRestoreGesture
-        {
-            internal IntPtr Window, Source, Destination, OriginalForeground;
-            internal uint Process, UpTime;
-            internal long Started;
-            internal Point ReleasePoint;
-        }
-
-        SettingsRestoreGesture settingsRestoreGesture;
-
-        internal static bool IsSingleSettingsIcon(TaskbarTargets.Target icon)
-        {
-            uint process;
-            return icon != null && icon.Button != null && !icon.Button.Grouped &&
-                icon.Windows != null && icon.Windows.Length == 1 && SettingsForm.IsSettingsWindow(icon.Window) &&
-                GetWindowThreadProcessId(icon.Window, out process) != 0 && process == icon.Process &&
-                process == NativeProcessIdentity.Current.Process;
-        }
-
-        void ArmSettingsIconRestore(Click candidate, MouseData input)
-        {
-            var probe = candidate.Verification;
-            var icon = probe != null && probe.Complete ? probe.Result : candidate.Origin;
-            if (!IsSingleSettingsIcon(icon) || candidate.ReleasedAt != DateTime.MinValue ||
-                !candidate.NativeGesture || !TaskbarNativeSelection.IsPhysicalPointer(input.Flags) ||
-                !TaskbarNativeSelection.IsFreshGesture(candidate.NativeDownTime, input.Time) || ModifiedClick() ||
-                TaskbarInput.IsDrag(candidate.Position, input.Position, SystemInformation.DragSize) ||
-                GetAncestor(WindowFromPoint(input.Position), GaRoot) != icon.Taskbar ||
-                MonitorFromPoint(input.Position, MonitorDefaultNearest) != candidate.TargetMonitor) return;
-            var release = targets.Find(icon.Taskbar, input.Position);
-            if (IsSingleSettingsIcon(release) && TaskbarTargets.SameButton(icon, release)) {
-                // Ordinary taskbar resolution does not populate ProcessStarted.
-                // The exact HWND is owned by this process, whose lifetime is known.
-                ArmSettingsRestore(icon.Window, icon.Process, NativeProcessIdentity.Current.Started, candidate.TargetMonitor, input);
-            }
-        }
-
-        void ArmSettingsRestore(IntPtr window, uint process, long started, IntPtr destination, MouseData input)
-        {
-            if (!SettingsForm.IsSettingsWindow(window) || started <= 0 || !IsIconic(window) || !ActionAllowed || MovementBusy) return;
-            IntPtr source = Native.MonitorFromWindow(window, MonitorDefaultNearest);
-            if (source == IntPtr.Zero || destination == IntPtr.Zero || source == destination) return;
-            settingsRestoreGesture = new SettingsRestoreGesture { Window = window, Source = source, Destination = destination,
-                Process = process, Started = started, UpTime = input.Time, ReleasePoint = input.Position,
-                OriginalForeground = foregroundWindow() };
-        }
-
-        // Only Settings can consume this proof, while the native restore is still pending.
-        internal bool TryTakeSettingsRestoreTarget(IntPtr window, out IntPtr monitor)
-        {
-            monitor = IntPtr.Zero;
-            var gesture = settingsRestoreGesture;
-            if (gesture == null || gesture.Window != window) return false;
-            settingsRestoreGesture = null;
-            uint process, lastInput = NativeTaskbar.InputTime();
-            var current = foregroundWindow();
-            if (current != IntPtr.Zero && current != gesture.OriginalForeground && current != window &&
-                !IsTaskbar(current) && !IsTaskbarPreviewWindow(current)) return false;
-            if (!Enabled || !ActionAllowed || MovementBusy || ModifiedClick() ||
-                unchecked((uint)Environment.TickCount - gesture.UpTime) > 250 || lastInput == 0 ||
-                unchecked((int)(lastInput - gesture.UpTime)) > 0 || !SettingsForm.IsSettingsWindow(window) || !IsIconic(window) ||
-                GetWindowThreadProcessId(window, out process) == 0 || process != gesture.Process ||
-                NativeProcessIdentity.Started(process) != gesture.Started || IsExcluded(window) ||
-                Native.MonitorFromWindow(window, MonitorDefaultNearest) != gesture.Source ||
-                MonitorFromPoint(gesture.ReleasePoint, MonitorDefaultNearest) != gesture.Destination) return false;
-            monitor = gesture.Destination;
-            return true;
-        }
-
-        void TrackHover(Point point)
-        {
-            IntPtr leaf = WindowFromPoint(point), root = GetAncestor(leaf, GaRoot);
-            IntPtr preview = PreviewAt(leaf, root, point);
-            if (preview != IntPtr.Zero && lastHoverTarget != null && DateTime.UtcNow - lastHoverAt < TimeSpan.FromSeconds(8)) {
-                lastHoverAt = DateTime.UtcNow;
-                targets.RequestPreview(lastHoverTarget, preview, point);
-                hoverTimer.Start();
-            } else if (IsTaskbar(root)) {
-                targets.Request(root, point); RememberHover(root, point); hoverTimer.Start();
-            } else { targets.LeaveHover(); hoverTimer.Stop(); }
-        }
-
-        static IntPtr PreviewAt(IntPtr leaf, IntPtr root, Point point)
-        {
-            if (IsTaskbarPreviewWindow(root)) return root;
-            Native.Rect bounds;
-            if (!IsTaskbar(root) || (Native.GetWindowRect(root, out bounds) && Contains(bounds, point))) return IntPtr.Zero;
-            // Windows can parent a thumbnail popup to the taskbar. GA_ROOT then
-            // returns the bar, so inspect the native child ancestry as well.
-            for (int depth = 0; leaf != IntPtr.Zero && leaf != root && depth < 8; depth++, leaf = GetAncestor(leaf, 1))
-                if (IsTaskbarPreviewWindow(leaf)) return leaf;
-            return IntPtr.Zero;
-        }
-
-        internal bool HandOffDrag(Point point, bool released)
-        {
-            if (directPress == null) return false;
-            Point origin = directOrigin;
-            directPress = null;
-            StopProcessing();
-            bool replayed = replayInput(origin, point, released);
-            LastStatus = replayed ? "Used normal Windows icon dragging" : "Windows could not resume this drag";
-            return replayed;
-        }
-
-        internal static bool Contains(Native.Rect bounds, Point point)
-        {
-            return point.X >= bounds.Left && point.X < bounds.Right && point.Y >= bounds.Top && point.Y < bounds.Bottom;
-        }
-
-        Click NewClick(Point position)
-        {
-            IntPtr priorWindow = GetAncestor(foregroundWindow(), GaRoot);
-            uint priorProcess;
-            GetWindowThreadProcessId(priorWindow, out priorProcess);
-            return new Click {
-                Position = position,
-                TargetMonitor = MonitorFromPoint(position, MonitorDefaultNearest),
-                PriorWindow = priorWindow, PriorProcess = priorProcess, PriorWasMinimized = IsIconic(priorWindow),
-                PriorMonitor = priorWindow == IntPtr.Zero ? IntPtr.Zero : Native.MonitorFromWindow(priorWindow, MonitorDefaultNearest),
-                Time = DateTime.UtcNow
-            };
-        }
-
-        static bool IsTaskbarPreviewWindow(IntPtr window)
-        {
-            if (window == IntPtr.Zero) return false;
-            var name = new StringBuilder(128);
-            GetClassName(window, name, name.Capacity);
-            string className = name.ToString();
-            if (!className.Equals("XamlExplorerHostIslandWindow", StringComparison.Ordinal) &&
-                !className.Equals("TaskListThumbnailWnd", StringComparison.Ordinal)) return false;
-            uint processId, shellProcessId;
-            GetWindowThreadProcessId(window, out processId);
-            GetWindowThreadProcessId(Native.GetShellWindow(), out shellProcessId);
-            return processId != 0 && processId == shellProcessId;
-        }
-
         internal event Action<IntPtr> ForegroundChanged;
         internal Action<IntPtr> ManualMoveStarted;
         void ForegroundEvent(IntPtr hook, uint eventType, IntPtr window, int objectId, int childId, uint thread, uint time)
         {
             if (eventType == EventSystemMoveSizeStart) {
-                ReturnPlacement.InvalidateManualMove(ref lastMove, window);
+                returns.Forget(window);
                 try { if (ManualMoveStarted != null) ManualMoveStarted(window); } catch (Exception) { }
                 if (movement.Busy && movementBefore != null && movementBefore.Window == window) CancelPending();
                 return;
@@ -1046,6 +457,7 @@ namespace TaskbarSelect
             var observer = ForegroundChanged;
             if (root != IntPtr.Zero && observer != null) observer(root);
             if (!Enabled || root == IntPtr.Zero) return;
+            if (click != null && click.OrdinaryRestore != null) click.OrdinaryRestore.ObserveForeground(root, time);
             if (click != null && click.NativeSelection != null) {
                 TraceGroupedQa("preview-event popup=" + (root == click.Preview) + " up=" + (click.ReleasedAt != DateTime.MinValue) +
                     " ticks=" + unchecked((int)(time - click.NativeDownTime)));
@@ -1135,556 +547,11 @@ namespace TaskbarSelect
             catch (System.Security.SecurityException) { return false; }
         }
 
-        internal static Native.Rect MapToWorkArea(Native.Rect current, Native.Rect source, Native.Rect target)
-        {
-            return MapWorkArea(current, source, target, false);
-        }
-
-        internal static Native.Rect MapRelativeToWorkArea(Native.Rect current, Native.Rect source, Native.Rect target, bool arranged = false)
-        {
-            return MapWorkArea(current, source, target, true, arranged);
-        }
-
-        static Native.Rect MapWorkArea(Native.Rect current, Native.Rect source, Native.Rect target, bool relativeSize, bool arranged = false)
-        {
-            long sourceWidth = Math.Max(1L, (long)source.Right - source.Left);
-            long sourceHeight = Math.Max(1L, (long)source.Bottom - source.Top);
-            long targetWidth = Math.Max(1L, (long)target.Right - target.Left);
-            long targetHeight = Math.Max(1L, (long)target.Bottom - target.Top);
-            long originalWidth = Math.Max(1L, (long)current.Right - current.Left);
-            long originalHeight = Math.Max(1L, (long)current.Bottom - current.Top);
-            double desiredWidth = originalWidth, desiredHeight = originalHeight;
-            if (relativeSize && arranged) {
-                // An arranged window uses the destination's snap proportions.
-                desiredWidth = (double)originalWidth * targetWidth / sourceWidth;
-                desiredHeight = (double)originalHeight * targetHeight / sourceHeight;
-            } else if (relativeSize) {
-                // Preserve the share of usable screen area with a uniform scale.
-                // If the window would overflow, reduce both axes to fit together.
-                double areaScale = Math.Sqrt(((double)targetWidth / sourceWidth) * ((double)targetHeight / sourceHeight));
-                double fitScale = Math.Min((double)Math.Min(targetWidth, Int32.MaxValue) / originalWidth,
-                    (double)Math.Min(targetHeight, Int32.MaxValue) / originalHeight);
-                double scale = Math.Min(areaScale, fitScale);
-                desiredWidth *= scale;
-                desiredHeight *= scale;
-            }
-            int width = ClampWindowSize(desiredWidth, targetWidth);
-            int height = ClampWindowSize(desiredHeight, targetHeight);
-            long availableX = Math.Max(0L, targetWidth - width);
-            long availableY = Math.Max(0L, targetHeight - height);
-            // Position is a fraction of the ORIGINAL free travel, before any size clamp.
-            // Exact end points remain flush; a full-span source has no position to retain.
-            double rx = RelativePosition((long)current.Left - source.Left, sourceWidth - originalWidth);
-            double ry = RelativePosition((long)current.Top - source.Top, sourceHeight - originalHeight);
-            long x = target.Left + (long)Math.Round(rx * availableX);
-            long y = target.Top + (long)Math.Round(ry * availableY);
-            return new Native.Rect { Left = (int)x, Top = (int)y, Right = (int)(x + width), Bottom = (int)(y + height) };
-        }
-
-        static double RelativePosition(long offset, long travel)
-        {
-            return travel <= 0 ? 0 : Math.Max(0, Math.Min(1, (double)offset / travel));
-        }
-
-        static int ClampWindowSize(double size, long target)
-        {
-            return (int)Math.Max(1, Math.Min(Math.Min(target, Int32.MaxValue), Math.Round(size)));
-        }
-
-        Native.Rect MapWindow(Native.Rect current, Native.Rect source, Native.Rect target)
-        {
-            return ScaleWindowSizeToMonitor ? MapRelativeToWorkArea(current, source, target) : MapToWorkArea(current, source, target);
-        }
-
-        internal static bool ValidVisibleFrame(Native.Rect outer, Native.Rect visible)
-        {
-            return visible.Right > visible.Left && visible.Bottom > visible.Top &&
-                visible.Left >= outer.Left && visible.Top >= outer.Top &&
-                visible.Right <= outer.Right && visible.Bottom <= outer.Bottom;
-        }
-
-        static bool OverlapsWorkArea(Native.Rect frame, Native.Rect work)
-        {
-            return work.Right > work.Left && work.Bottom > work.Top && frame.Left < work.Right &&
-                frame.Right > work.Left && frame.Top < work.Bottom && frame.Bottom > work.Top;
-        }
-
-        internal static bool TryFitMovedWindow(Native.Rect outer, Native.Rect visible, Native.Rect work, out Native.Rect fitted)
-        {
-            fitted = outer;
-            if (!ValidVisibleFrame(outer, outer) || !ValidVisibleFrame(work, work)) return false;
-            if (!ValidVisibleFrame(outer, visible)) visible = outer;
-            // The app has already chosen its size. Fit each axis where possible,
-            // and keep the top or left edge accessible if the window is too large.
-            long width = (long)visible.Right - visible.Left, height = (long)visible.Bottom - visible.Top;
-            long x = Math.Max(work.Left, Math.Min((long)visible.Left, (long)work.Right - width));
-            long y = Math.Max(work.Top, Math.Min((long)visible.Top, (long)work.Bottom - height));
-            long dx = x - visible.Left, dy = y - visible.Top;
-            if ((dx == 0 && dy == 0) || (long)outer.Right - outer.Left > Int32.MaxValue ||
-                (long)outer.Bottom - outer.Top > Int32.MaxValue || outer.Left + dx < Int32.MinValue ||
-                outer.Top + dy < Int32.MinValue || outer.Right + dx > Int32.MaxValue || outer.Bottom + dy > Int32.MaxValue) return false;
-            fitted = new Native.Rect { Left = (int)(outer.Left + dx), Top = (int)(outer.Top + dy),
-                Right = (int)(outer.Right + dx), Bottom = (int)(outer.Bottom + dy) };
-            return true;
-        }
-
-        internal static Native.Rect MapFramedWindow(Native.Rect outer, Native.Rect visible,
-            Native.Rect source, Native.Rect target, bool relativeSize, bool arranged = false)
-        {
-            if (!ValidVisibleFrame(outer, visible)) visible = outer;
-            var mapped = MapWorkArea(visible, source, target, relativeSize, arranged);
-            if (arranged) AlignArrangedEdges(ref mapped, outer, source, target);
-            // SetWindowPos still needs outer bounds. Invisible resize borders may extend
-            // beyond the work area, while the visible frame fits it without artificial gaps.
-            Native.Rect framed;
-            return ReturnPlacement.TryAddFrameMargins(mapped, outer, visible, out framed) ? framed :
-                MapWorkArea(outer, source, target, relativeSize, arranged);
-        }
-
-        static void AlignArrangedEdges(ref Native.Rect mapped, Native.Rect outer, Native.Rect source, Native.Rect target)
-        {
-            // A snapped window can align its outer edge instead of its visible
-            // edge. Normalize only exact work-area contacts.
-            int dx = outer.Left == source.Left ? target.Left - mapped.Left :
-                outer.Right == source.Right ? target.Right - mapped.Right : 0;
-            int dy = outer.Top == source.Top ? target.Top - mapped.Top :
-                outer.Bottom == source.Bottom ? target.Bottom - mapped.Bottom : 0;
-            Offset(ref mapped, dx, dy);
-        }
-
-        internal static bool Arranged(IntPtr window)
-        {
-            try { return IsWindowArranged(window); }
-            catch (EntryPointNotFoundException) { return false; }
-        }
-
-        // One verified sequence for the current window. Actual bounds guard continuity,
-        // while the relative layout stays anchored to the original work area.
-        internal sealed class ReturnPlacement
-        {
-            internal WindowHistory.Entry Before, After;
-            internal Native.Rect Original, ReturnBounds, Moved;
-            internal bool RelativeSize;
-            internal bool HasRelativeAnchor { get; private set; }
-            Native.Rect originalVisible;
-
-            internal static bool SameMonitor(Native.MonitorInfo a, Native.MonitorInfo b)
-            {
-                return a.Device == b.Device && a.Flags == b.Flags &&
-                    AreaPolicy.Equal(a.Monitor, b.Monitor) && AreaPolicy.Equal(a.Work, b.Work);
-            }
-
-            static bool SameWindow(WindowHistory.Entry a, WindowHistory.Entry b)
-            {
-                return a != null && b != null && a.Window == b.Window && a.Process != 0 &&
-                    a.Process == b.Process && a.ProcessStarted != 0 && a.ProcessStarted == b.ProcessStarted;
-            }
-
-            static bool RelativeCandidate(WindowHistory.Entry entry)
-            {
-                return entry.IsNormal && !entry.FullscreenBounds.HasValue;
-            }
-
-            static bool MatchesRelativeSource(ReturnPlacement saved, WindowHistory.Entry current, Native.Rect outer)
-            {
-                // DWM frame margins can settle separately after a move. The
-                // outer bounds and manual-move events guard continuity.
-                return saved != null && saved.HasRelativeAnchor && SameWindow(saved.After, current) && RelativeCandidate(current) &&
-                    saved.After.ArrangedBounds.HasValue == current.ArrangedBounds.HasValue &&
-                    SameMonitor(saved.After.Monitor, current.Monitor) && AreaPolicy.Equal(outer, saved.Moved) &&
-                    (!current.VisibleBounds.HasValue || AreaPolicy.Equal(current.VisibleBounds.Value, outer));
-            }
-
-            internal static bool TryMapRelative(ReturnPlacement saved, WindowHistory.Entry current,
-                Native.Rect outer, Native.Rect visible, Native.MonitorInfo target, Native.MonitorInfo originNow,
-                out Native.Rect mapped)
-            {
-                mapped = new Native.Rect();
-                if (!MatchesRelativeSource(saved, current, outer) || !SameMonitor(saved.Before.Monitor, originNow) ||
-                    target.Work.Right <= target.Work.Left || target.Work.Bottom <= target.Work.Top) return false;
-                if (SameMonitor(target, saved.Before.Monitor)) {
-                    mapped = saved.ReturnBounds;
-                    return true;
-                }
-                if (!ValidVisibleFrame(outer, visible)) visible = outer;
-                var originWork = saved.Before.Monitor.Work;
-                bool arranged = saved.Before.ArrangedBounds.HasValue;
-                var relativeVisible = MapRelativeToWorkArea(saved.originalVisible, originWork, target.Work, arranged);
-                if (arranged) AlignArrangedEdges(ref relativeVisible, saved.Original, originWork, target.Work);
-                return TryAddFrameMargins(relativeVisible, outer, visible, out mapped);
-            }
-
-            internal static bool TryAddFrameMargins(Native.Rect mapped, Native.Rect outer, Native.Rect visible, out Native.Rect framed)
-            {
-                long left = mapped.Left - (visible.Left - (long)outer.Left);
-                long top = mapped.Top - (visible.Top - (long)outer.Top);
-                long right = mapped.Right + (outer.Right - (long)visible.Right);
-                long bottom = mapped.Bottom + (outer.Bottom - (long)visible.Bottom);
-                if (left < Int32.MinValue || top < Int32.MinValue || right > Int32.MaxValue || bottom > Int32.MaxValue ||
-                    right - left > Int32.MaxValue || bottom - top > Int32.MaxValue) {
-                    framed = new Native.Rect();
-                    return false;
-                }
-                framed = new Native.Rect { Left = (int)left, Top = (int)top, Right = (int)right, Bottom = (int)bottom };
-                return true;
-            }
-
-            internal static ReturnPlacement CreateRelative(ReturnPlacement continued, WindowHistory.Entry before,
-                WindowHistory.Entry after, Native.Rect original, Native.Rect originalVisible, Native.Rect actual,
-                Native.Rect actualVisible, Native.MonitorInfo target)
-            {
-                if (!SameWindow(before, after) || !RelativeCandidate(before) || !RelativeCandidate(after) || !SameMonitor(after.Monitor, target) ||
-                    !ValidVisibleFrame(actual, actualVisible) ||
-                    (after.VisibleBounds.HasValue && !AreaPolicy.Equal(after.VisibleBounds.Value, actual))) return null;
-                if (!OverlapsWorkArea(actualVisible, target.Work)) return null;
-                if (continued != null) {
-                    if (!MatchesRelativeSource(continued, before, original)) return null;
-                    before = continued.Before;
-                    original = continued.Original;
-                    originalVisible = continued.originalVisible;
-                } else if (!ValidVisibleFrame(original, originalVisible) || !OverlapsWorkArea(originalVisible, before.Monitor.Work) ||
-                    (before.VisibleBounds.HasValue && !AreaPolicy.Equal(before.VisibleBounds.Value, original))) return null;
-                var work = before.Monitor.Work;
-                var returnBounds = before.ArrangedBounds.HasValue && ValidVisibleFrame(work, originalVisible) ?
-                    MapFramedWindow(original, originalVisible, work, work, false, true) : original;
-                return new ReturnPlacement { Before = before, After = after, Original = original, ReturnBounds = returnBounds,
-                    Moved = actual, RelativeSize = true, HasRelativeAnchor = true,
-                    originalVisible = originalVisible };
-            }
-
-            internal static ReturnPlacement Create(WindowHistory.Entry before, WindowHistory.Entry after,
-                Native.Rect original, Native.Rect visible, Native.Rect requested, Native.Rect actual,
-                Native.MonitorInfo target, bool relativeSize, bool arranged = false)
-            {
-                if (!SameWindow(before, after) || !before.IsNormal || !after.IsNormal ||
-                    !SameMonitor(after.Monitor, target) || !AreaPolicy.Equal(requested, actual) ||
-                    !ValidVisibleFrame(original, visible) || !ValidVisibleFrame(before.Monitor.Work, visible)) return null;
-                // Retain the measured source, but do not reintroduce a known invisible-
-                // border inset at an arranged outer-edge contact. No source size changes.
-                var returnBounds = arranged ? MapFramedWindow(original, visible, before.Monitor.Work, before.Monitor.Work, false, true) : original;
-                return new ReturnPlacement { Before = before, After = after, Original = original,
-                    ReturnBounds = returnBounds, Moved = actual, RelativeSize = relativeSize };
-            }
-
-            internal static bool Take(ref ReturnPlacement saved, WindowHistory.Entry current,
-                Native.Rect outer, Native.MonitorInfo target, bool relativeSize, out Native.Rect original)
-            {
-                var record = saved; saved = null; original = new Native.Rect();
-                if (record == null || record.HasRelativeAnchor || !SameWindow(record.After, current) || !current.IsNormal ||
-                    relativeSize != record.RelativeSize || !AreaPolicy.Equal(outer, record.Moved) ||
-                    !SameMonitor(current.Monitor, record.After.Monitor) || !SameMonitor(target, record.Before.Monitor)) return false;
-                original = record.ReturnBounds;
-                return true;
-            }
-
-            internal static void InvalidateManualMove(ref ReturnPlacement saved, IntPtr window)
-            {
-                if (saved != null && saved.After.Window == window) saved = null;
-            }
-        }
-
         internal bool IsExcluded(IntPtr window)
         {
             if (ExcludedApps.Count == 0) return false;
             var app = AppCatalog.ForWindow(window);
             return app == null || AppCatalog.Matches(ExcludedApps, app.Key);
-        }
-
-        bool CanDirectMove(TaskbarTargets.Target target, IntPtr monitor, bool physicalNativeInput = false)
-        {
-            lastDirectCheck = TaskbarDirectDecision.Accepted;
-            if (target == null) return RejectDirectCheck(TaskbarDirectDecision.NoTarget);
-            if (target.Button == null) return RejectDirectCheck(TaskbarDirectDecision.MissingButton);
-            if (!TaskbarNativeSelection.DirectTargetShape(target)) return RejectDirectCheck(target.NeedsNativeSelection && target.ShellProof == null ?
-                TaskbarDirectDecision.MissingShellProof : TaskbarDirectDecision.Shape);
-            if (target.NeedsNativeSelection && (!physicalNativeInput || !TaskManagerShellIdentity.ProofIsCurrent(target.ShellProof)))
-                return RejectDirectCheck(!physicalNativeInput ? TaskbarDirectDecision.Input : TaskbarDirectDecision.StaleShellProof);
-            Native.Rect currentTaskbarBounds;
-            if (target.NeedsNativeSelection && (!Native.GetWindowRect(target.Taskbar, out currentTaskbarBounds) ||
-                !AreaPolicy.Equal(currentTaskbarBounds, target.TaskbarBounds))) return RejectDirectCheck(TaskbarDirectDecision.TaskbarChanged);
-            uint pid; GetWindowThreadProcessId(target.Window, out pid);
-            if (pid == 0 || pid != target.Process) return RejectDirectCheck(TaskbarDirectDecision.ProcessChanged);
-            if (!IsWindowVisible(target.Window)) return RejectDirectCheck(TaskbarDirectDecision.Hidden);
-            if (AppCatalog.Matches(ExcludedApps, target.AppKey)) return RejectDirectCheck(TaskbarDirectDecision.Excluded);
-            IntPtr source = Native.MonitorFromWindow(target.Window, MonitorDefaultNearest);
-            bool fullscreen = WindowShelfCatalog.IsFullscreenForMovement(target.Window);
-            bool allowed = DirectMoveAllowed(target.Window != IntPtr.Zero, target.Button.Grouped, source, monitor, fullscreen, AllowMovingFullscreenApps);
-            if (!allowed) lastDirectCheck = target.Button.Grouped ? TaskbarDirectDecision.Grouped :
-                source == IntPtr.Zero || monitor == IntPtr.Zero ? TaskbarDirectDecision.MonitorUnknown :
-                source == monitor ? TaskbarDirectDecision.SameMonitor : fullscreen && !AllowMovingFullscreenApps ?
-                TaskbarDirectDecision.Fullscreen : TaskbarDirectDecision.Shape;
-            return allowed;
-        }
-        bool RejectDirectCheck(TaskbarDirectDecision reason) { lastDirectCheck = reason; return false; }
-
-        bool TryStartDeferredClick(TaskbarTargets.Target cached, IntPtr taskbar, IntPtr monitor, Point point, bool physical, uint downTime)
-        {
-            long began = Stopwatch.GetTimestamp();
-            DateTime downUtc = DateTime.UtcNow;
-            if (ModifiedClick() || disposed || movement.Busy || !Enabled || deferredClick != null) return false;
-            if (!NativeTaskbarHandoff.WithinDeadline(downTime, unchecked((uint)Environment.TickCount))) return false;
-            var support = WindowMoveWorker.Administrator;
-            if (support != null && support.HasUncertainOperation) return false;
-            IntPtr foreground = GetAncestor(foregroundWindow(), GaRoot);
-            if (foreground == IntPtr.Zero || !IsCurrentForeground(foreground) || !WindowShelfCatalog.IsTaskbarCandidate(foreground)) return false;
-            if (cached != null && (cached.Button == null || cached.Button.Grouped ||
-                (cached.Window != IntPtr.Zero && cached.Window != foreground))) return false;
-            if (cached != null && cached.NeedsNativeSelection && !physical) return false;
-            if (lastDirectCheck == TaskbarDirectDecision.Excluded || lastDirectCheck == TaskbarDirectDecision.Fullscreen ||
-                lastDirectCheck == TaskbarDirectDecision.Grouped || lastDirectCheck == TaskbarDirectDecision.SameMonitor) return false;
-            uint process;
-            if (GetWindowThreadProcessId(foreground, out process) == 0 || process == 0) return false;
-            var identity = NativeProcessIdentity.Read(process);
-            var caller = NativeProcessIdentity.Current;
-            IntPtr sourceMonitor = Native.MonitorFromWindow(foreground, MonitorDefaultNearest);
-            bool elevated = NativeProcessIdentity.RequiresAdministrator(caller, identity);
-            // An unknown token is not evidence of an ordinary app. Bind the
-            // original PID/start/integrity independently of later button flags.
-            if (!DeferredTaskbarClick.IdentityCurrent(caller, identity, identity, elevated)) return false;
-            if (!DeferredTaskbarClick.CanBegin(physical, ModifiedClick(), Enabled, movement.Busy, true, elevated,
-                support != null && support.Active && !support.HasUncertainOperation,
-                sourceMonitor != IntPtr.Zero && monitor != IntPtr.Zero && sourceMonitor != monitor, false,
-                support != null && support.HasUncertainOperation)) return false;
-            if (identity.Started <= 0 || (WindowShelfCatalog.IsFullscreenForMovement(foreground) && !AllowMovingFullscreenApps)) return false;
-            uint shell; long shellStarted; Native.Rect taskbarBounds;
-            var source = new Native.MonitorInfo { Size = Marshal.SizeOf(typeof(Native.MonitorInfo)) };
-            var target = new Native.MonitorInfo { Size = Marshal.SizeOf(typeof(Native.MonitorInfo)) };
-            if (!TaskManagerShellIdentity.ReadTaskbar(taskbar, out shell, out shellStarted) ||
-                !Native.GetWindowRect(taskbar, out taskbarBounds) || !Contains(taskbarBounds, point) ||
-                MonitorFromPoint(point, MonitorDefaultNearest) != monitor ||
-                !Native.GetMonitorInfo(sourceMonitor, ref source) || !Native.GetMonitorInfo(monitor, ref target) ||
-                NativeProcessIdentity.Started(process) != identity.Started || !IsCurrentForeground(foreground) || ModifiedClick()) return false;
-            uint dpi;
-            try { dpi = GetDpiForWindow(taskbar); } catch (EntryPointNotFoundException) { dpi = 96; }
-            StopProcessing();
-            deferredClick = new DeferredRequest(foreground, process, identity.Started, taskbar, shell, shellStarted,
-                taskbarBounds, sourceMonitor, source, monitor, target, point,
-                TaskbarInput.DirectDragThreshold(SystemInformation.DragSize, dpi), downTime, ExcludedApps,
-                AllowMovingFullscreenApps, ScaleWindowSizeToMonitor, began, downUtc,
-                physical, elevated, cached != null && cached.NeedsNativeSelection, identity);
-            gestureDiagnostics.DownContext(true, false);
-            gestureDiagnostics.Waiting(TaskbarGestureRoute.DeferredPending);
-            LastStatus = "Verifying the taskbar icon before moving";
-            timer.Start();
-            return true;
-        }
-        bool DeferredGeometryCurrent(DeferredRequest request)
-        {
-            uint shell; long started; Native.Rect bounds;
-            var source = new Native.MonitorInfo { Size = Marshal.SizeOf(typeof(Native.MonitorInfo)) };
-            var target = new Native.MonitorInfo { Size = Marshal.SizeOf(typeof(Native.MonitorInfo)) };
-            return TaskManagerShellIdentity.ReadTaskbar(request.Taskbar, out shell, out started) &&
-                shell == request.ShellProcess && started == request.ShellStarted &&
-                Native.GetWindowRect(request.Taskbar, out bounds) && AreaPolicy.Equal(bounds, request.TaskbarBounds) &&
-                Native.GetMonitorInfo(request.SourceMonitor, ref source) && ReturnPlacement.SameMonitor(request.Source, source) &&
-                Native.GetMonitorInfo(request.TargetMonitor, ref target) && ReturnPlacement.SameMonitor(request.Target, target) &&
-                MonitorFromPoint(request.Origin, MonitorDefaultNearest) == request.TargetMonitor;
-        }
-        bool DeferredContextCurrent(DeferredRequest request)
-        {
-            var support = WindowMoveWorker.Administrator;
-            uint process;
-            if (disposed || !Enabled || ModifiedClick() || (support != null && support.HasUncertainOperation) ||
-                (request.RequiresAdministrator && (!request.PhysicalDown || support == null || !support.Active)) ||
-                request.FullscreenAllowed != AllowMovingFullscreenApps || request.RelativeSize != ScaleWindowSizeToMonitor ||
-                !Object.ReferenceEquals(request.Rules, ExcludedApps) || request.RuleKeys.Count != ExcludedApps.Count ||
-                !IsCurrentForeground(request.Window) || !WindowShelfCatalog.IsTaskbarCandidate(request.Window) ||
-                GetWindowThreadProcessId(request.Window, out process) == 0 || process != request.Process ||
-                !DeferredTaskbarClick.IdentityCurrent(NativeProcessIdentity.Current, request.Identity,
-                    NativeProcessIdentity.Read(process), request.RequiresAdministrator) ||
-                Native.MonitorFromWindow(request.Window, MonitorDefaultNearest) != request.SourceMonitor || !DeferredGeometryCurrent(request)) return false;
-            for (int i = 0; i < request.RuleKeys.Count; i++)
-                if (request.RuleKeys[i] != (ExcludedApps[i] == null ? null : ExcludedApps[i].Key)) return false;
-            return true;
-        }
-        void ReleaseDeferredClick(MouseData input)
-        {
-            var request = deferredClick;
-            if (request == null) return;
-            request.End = input.Position; request.UpTime = input.Time;
-            request.PhysicalUp = TaskbarNativeSelection.IsPhysicalPointer(input.Flags);
-            bool dragged = TaskbarInput.IsDirectDrag(request.Origin, request.End, request.DragThreshold);
-            request.State.Release(request.PhysicalUp, ModifiedClick(), Contains(request.TaskbarBounds, request.End), dragged, Stopwatch.GetTimestamp());
-            if (request.PhysicalUp != request.PhysicalDown) {
-                FinishDeferredClick(request, request.State.Abort(DeferredGeometryCurrent(request)), false); return;
-            }
-            if (dragged || ModifiedClick() || !Contains(request.TaskbarBounds, request.End)) {
-                FinishDeferredClick(request, request.State.Abort(DeferredGeometryCurrent(request)), false); return;
-            }
-            request.Verification = targets.Verify(request.Taskbar, request.Origin,
-                new TaskbarTargets.PreferredWindow(request.Window, request.Process, request.Started));
-            timer.Start();
-        }
-        void AbortDeferredClick()
-        {
-            var request = deferredClick;
-            if (request != null) FinishDeferredClick(request, request.State.Abort(DeferredGeometryCurrent(request)), false);
-        }
-        void FinishDeferredClick(DeferredRequest request, DeferredTaskbarAction action, bool allowLegacy)
-        {
-            if (action == DeferredTaskbarAction.None) return;
-            if (Object.ReferenceEquals(deferredClick, request)) deferredClick = null;
-            targets.CancelVerification(request.Verification);
-            bool replayed = false;
-            bool released = action == DeferredTaskbarAction.ReplayClick;
-            bool resumeLegacy = allowLegacy && released && request.State.Released && request.PhysicalUp == request.PhysicalDown && !disposed && Enabled && !ModifiedClick() &&
-                TaskbarNativeSelection.IsFreshGesture(request.DownTime, unchecked((uint)Environment.TickCount)) && DeferredContextCurrent(request);
-            if (resumeLegacy) { activatedWindow = IntPtr.Zero; activatedAt = DateTime.MinValue; }
-            if (action == DeferredTaskbarAction.ReplayDown || released) {
-                Point? observedCursor = replayObservation.Cursor();
-                if (DeferredGeometryCurrent(request) && observedCursor.HasValue) {
-                    Point cursor = observedCursor.Value;
-                    if (!released && !replayObservation.LeftButtonDown()) released = true;
-                    bool safeReleased = !released || (replayObservation.RootAtPoint(cursor) == request.Taskbar &&
-                        !TaskbarInput.IsDrag(request.End, cursor, SystemInformation.DragSize));
-                    if (safeReleased) replayed = replayInput(request.Origin, released ? request.End : cursor, released);
-                }
-            }
-            if (resumeLegacy && replayed && released && !disposed && Enabled && !ModifiedClick() &&
-                TaskbarNativeSelection.IsFreshGesture(request.DownTime, unchecked((uint)Environment.TickCount)) && DeferredGeometryCurrent(request)) {
-                click = new Click { Position = request.Origin, Taskbar = request.Taskbar, TargetMonitor = request.TargetMonitor,
-                    PriorWindow = request.Window, PriorProcess = request.Process, PriorMonitor = request.SourceMonitor,
-                    Time = request.DownUtc, ReleasedAt = DateTime.UtcNow, NativeGesture = request.PhysicalDown && request.PhysicalUp, NativeDownTime = request.DownTime,
-                    Verification = targets.Verify(request.Taskbar, request.Origin,
-                        new TaskbarTargets.PreferredWindow(request.Window, request.Process, request.Started)) };
-                gestureDiagnostics.Waiting(TaskbarGestureRoute.NativePending); timer.Start();
-                return;
-            }
-            gestureDiagnostics.Complete(action == DeferredTaskbarAction.ReplayClick || action == DeferredTaskbarAction.ReplayDown ?
-                TaskbarGestureRoute.DeferredReplay : TaskbarGestureRoute.Deferred, false, replayed);
-            if (!disposed && click == null && directRelease == null) timer.Stop();
-        }
-        void ProcessDeferredClick()
-        {
-            var request = deferredClick;
-            if (request == null) return;
-            if (!DeferredGeometryCurrent(request)) { FinishDeferredClick(request, request.State.Abort(false), false); return; }
-            bool context = DeferredContextCurrent(request);
-            bool complete = request.Verification != null && request.Verification.Complete;
-            var target = complete ? request.Verification.Result : null;
-            if (complete) ObserveGestureProbe(request.Verification);
-            bool verified = false;
-            if (request.State.Released && complete && context) {
-                verified = DeferredTaskbarClick.MatchesTarget(target, request.Window, request.Process, request.Started) && target.Taskbar == request.Taskbar &&
-                    target.Button != null && Contains(target.Button.ButtonBounds, request.Origin) && Contains(target.Button.ButtonBounds, request.End) &&
-                    AreaPolicy.Equal(target.TaskbarBounds, request.TaskbarBounds) &&
-                    (!request.NativeSelectionRequired || target.NeedsNativeSelection) &&
-                    DeferredTaskbarClick.GestureCurrent(DeferredTaskbarClick.ProtectedInput(request.RequiresAdministrator,
-                        request.NativeSelectionRequired, target.NeedsNativeSelection), request.PhysicalDown, request.PhysicalUp,
-                        request.DownTime, request.UpTime, unchecked((uint)Environment.TickCount), ModifiedClick()) &&
-                    CanDirectMove(target, request.TargetMonitor, request.PhysicalDown);
-                gestureDiagnostics.Verified(verified);
-            }
-            DeferredTaskbarAction action = request.State.Evaluate(complete, verified, context, Stopwatch.GetTimestamp());
-            if (action != DeferredTaskbarAction.Move) { FinishDeferredClick(request, action, context); return; }
-            if (!DeferredContextCurrent(request)) { FinishDeferredClick(request, request.State.Abort(true), false); return; }
-            bool moved = MoveFromTaskbar(request.Window, request.TargetMonitor);
-            action = request.State.AfterMove(moved, movementMayHaveChanged, movementInterrupted);
-            if (moved) gestureDiagnostics.Complete(TaskbarGestureRoute.Deferred, true, false);
-            FinishDeferredClick(request, action, false);
-            SetMoveStatus(moved, "Moved window after verifying its taskbar icon", "The verified window could not be moved");
-        }
-
-        static bool ModifiedClick()
-        {
-            return ModifierMask() != 0;
-        }
-        static int ModifierMask()
-        {
-            int result = 0;
-            for (int index = 0; index < ModifierKeys.Length; index++) if ((GetAsyncKeyState(ModifierKeys[index]) & 0x8000) != 0) result |= 1 << index;
-            return result;
-        }
-
-        internal bool TryStartDirectMove(TaskbarTargets.Target target, IntPtr monitor)
-        {
-            return TryStartDirectMove(target, monitor, target == null || target.Button == null ? new Point() : target.Button.Position);
-        }
-
-        internal bool TryStartDirectMove(TaskbarTargets.Target target, IntPtr monitor, Point pressPoint)
-        { return TryStartDirectMove(target, monitor, pressPoint, false, unchecked((uint)Environment.TickCount)); }
-
-        internal bool TryStartDirectMove(TaskbarTargets.Target target, IntPtr monitor, Point pressPoint, bool physicalNativeInput)
-        { return TryStartDirectMove(target, monitor, pressPoint, physicalNativeInput, unchecked((uint)Environment.TickCount)); }
-
-        internal bool TryStartDirectMove(TaskbarTargets.Target target, IntPtr monitor, Point pressPoint, bool physicalNativeInput, uint nativeDownTime)
-        {
-            // Inactive apps need Explorer's original click to receive foreground permission.
-            bool native = target != null && target.NeedsNativeSelection;
-            if (disposed || movement.Busy || !Enabled) {
-                gestureDiagnostics.Direct(disposed ? TaskbarDirectDecision.Disposed : movement.Busy ? TaskbarDirectDecision.Busy : TaskbarDirectDecision.Disabled); return false;
-            }
-            if (!TaskbarNativeSelection.DirectGestureAllowed(native, physicalNativeInput, physicalNativeInput,
-                nativeDownTime, nativeDownTime, unchecked((uint)Environment.TickCount), ModifiedClick())) {
-                gestureDiagnostics.Direct(TaskbarDirectDecision.Input); return false;
-            }
-            if (!CanDirectMove(target, monitor, physicalNativeInput)) { gestureDiagnostics.Direct(lastDirectCheck); return false; }
-            bool directForeground = IsCurrentForeground(target.Window);
-            gestureDiagnostics.DownContext(directForeground, false);
-            if (!directForeground) { gestureDiagnostics.Direct(TaskbarDirectDecision.Foreground); return false; }
-            Native.Rect taskbarBounds;
-            if (native && (!Contains(target.Button.ButtonBounds, pressPoint) ||
-                MonitorFromPoint(pressPoint, MonitorDefaultNearest) != monitor ||
-                !Native.GetWindowRect(target.Taskbar, out taskbarBounds) || !AreaPolicy.Equal(taskbarBounds, target.TaskbarBounds))) {
-                gestureDiagnostics.Direct(TaskbarDirectDecision.PointChanged); return false;
-            }
-            gestureDiagnostics.Direct(TaskbarDirectDecision.Accepted);
-            StopProcessing();
-            directPress = target; directMonitor = monitor;
-            directOrigin = pressPoint; directEnd = directOrigin; directCancelled = false;
-            directSourceMonitor = Native.MonitorFromWindow(target.Window, MonitorDefaultNearest);
-            directPhysicalDown = physicalNativeInput; directPhysicalUp = false;
-            directNativeDownTime = nativeDownTime; directNativeUpTime = 0;
-            uint dpi;
-            try { dpi = GetDpiForWindow(target.Taskbar); }
-            catch (EntryPointNotFoundException) { dpi = 96; }
-            directDragThreshold = TaskbarInput.DirectDragThreshold(SystemInformation.DragSize, dpi);
-            LastStatus = "Ready to move window";
-            return true;
-        }
-
-        internal void CompleteDirectPress(bool inside)
-        { CompleteDirectPress(inside, false, unchecked((uint)Environment.TickCount)); }
-
-        internal void CompleteDirectPress(bool inside, bool physicalNativeInput, uint nativeUpTime)
-        {
-            var pressed = directPress; directPress = null;
-            if (pressed != null && Enabled && inside && !directCancelled && !ModifiedClick()) {
-                if (directPhysicalDown != physicalNativeInput ||
-                    !TaskbarNativeSelection.DirectGestureAllowed(pressed.NeedsNativeSelection, directPhysicalDown,
-                    physicalNativeInput, directNativeDownTime, nativeUpTime, unchecked((uint)Environment.TickCount), false)) {
-                    gestureDiagnostics.Complete(TaskbarGestureRoute.Cancelled, false, false);
-                    StopProcessing(); LastStatus = "Taskbar input changed; direct move cancelled"; return;
-                }
-                if (!IsCurrentForeground(pressed.Window)) {
-                    gestureDiagnostics.Complete(TaskbarGestureRoute.Cancelled, false, false);
-                    StopProcessing(); LastStatus = "Foreground changed; direct move cancelled"; return;
-                }
-                directRelease = pressed;
-                directPhysicalUp = physicalNativeInput; directNativeUpTime = nativeUpTime;
-                directReleasedAt = DateTime.UtcNow;
-                directCheck = targets.Verify(pressed.Taskbar, directOrigin);
-                timer.Start();
-            } else if (pressed != null) gestureDiagnostics.Complete(TaskbarGestureRoute.Cancelled, false, false);
-        }
-
-        internal static bool DirectMoveAllowed(bool resolved, bool grouped, IntPtr source, IntPtr target, bool fullscreen, bool allowFullscreen = false)
-        {
-            return resolved && !grouped && (!fullscreen || allowFullscreen) && source != IntPtr.Zero && target != IntPtr.Zero && source != target;
-        }
-
-        internal static bool DirectReplayAllowed(bool success, bool interrupted, bool disposed, bool verified, bool mayHaveChanged)
-        {
-            // A failed proof did not attempt this gesture's move, even if an
-            // earlier gesture left the diagnostic mutation flag set. After a
-            // verified move starts, ordinary and elevated targets share the
-            // same no-replay rule for a partial or uncertain mutation.
-            return !success && !interrupted && !disposed && (!verified || !mayHaveChanged);
-        }
-
-        bool IsCurrentForeground(IntPtr window)
-        {
-            return window != IntPtr.Zero && !IsIconic(window) && GetAncestor(foregroundWindow(), GaRoot) == window;
         }
 
         internal bool MoveFromShelf(ShelfWindow selected, Display display)
@@ -1805,357 +672,6 @@ namespace TaskbarSelect
             if (FullscreenChecked != null) FullscreenChecked(this, EventArgs.Empty);
         }
 
-        internal bool MoveToMonitor(IntPtr window, IntPtr targetMonitor)
-        { return MoveToMonitor(window, targetMonitor, null); }
-        internal bool MoveFromTaskbar(IntPtr window, IntPtr targetMonitor)
-        { return MoveToMonitor(window, targetMonitor, null, true); }
-        bool AuthorizedHiddenMinimize(ShelfWindow expected)
-        {
-            ShelfWindow current;
-            return expected != null && ShelfMinimizes.TryRead(expected, ExcludedApps, out current) &&
-                !IsWindowVisible(current.Handle) && IsIconic(current.Handle);
-        }
-        bool MoveToMonitor(IntPtr window, IntPtr targetMonitor, ShelfWindow shelfSelection, bool fromTaskbar = false,
-            PreviewTester.HoverSnapshot thumbnailSelection = null)
-        {
-            if (!BeginMovement(shelfSelection != null, false)) return false;
-            fullscreenObservation.Stop(); observedFullscreen = null;
-            try { return MoveToMonitorCore(window, targetMonitor, shelfSelection, fromTaskbar, thumbnailSelection); }
-            catch (MovementInterruptedException) {
-                movementInterrupted = true;
-                lastMove = null;
-                if (!disposed) LastStatus = movement.Expired ? "Window move timed out; no further move was queued" : "Window move cancelled";
-                return false;
-            } finally { taskbarMovingWindow = IntPtr.Zero; EndMovement(); }
-        }
-        bool MoveToMonitorCore(IntPtr window, IntPtr targetMonitor, ShelfWindow shelfSelection, bool fromTaskbar,
-            PreviewTester.HoverSnapshot thumbnailSelection)
-        {
-            var previousMove = lastMove;
-            bool hidden = !IsWindowVisible(window);
-            if (!IsWindow(window) || (hidden && (shelfSelection == null || shelfSelection.Handle != window || !AuthorizedHiddenMinimize(shelfSelection)))) return false;
-            if (IsExcluded(window)) { LastStatus = "App excluded from window movement"; return false; }
-            // Taskbar, Ghost Bar and shortcut moves share the catalog's classifier,
-            // including captionless maximized windows. Recovery Undo remains usable.
-            bool fullscreen; Native.Rect fullscreenBounds;
-            if (!WindowShelfCatalog.TryReadFullscreenMovement(window, out fullscreen, out fullscreenBounds)) {
-                preserveMoveStatus = true;
-                LastStatus = "Restore this window first, then retry the move; its fullscreen restore bounds are unavailable";
-                return false;
-            }
-            if (fullscreen && !AllowMovingFullscreenApps) { LastStatus = "Enable Allow moving fullscreen apps first"; return false; }
-            IntPtr sourceMonitor = Native.MonitorFromWindow(window, MonitorDefaultNearest);
-            if (sourceMonitor == IntPtr.Zero || targetMonitor == IntPtr.Zero) return false;
-            if (sourceMonitor == targetMonitor) return true;
-            if (fromTaskbar) taskbarMovingWindow = window;
-            var source = new Native.MonitorInfo { Size = Marshal.SizeOf(typeof(Native.MonitorInfo)) };
-            var target = new Native.MonitorInfo { Size = Marshal.SizeOf(typeof(Native.MonitorInfo)) };
-            Native.Rect current;
-            if (!Native.GetMonitorInfo(sourceMonitor, ref source) || !Native.GetMonitorInfo(targetMonitor, ref target) || !Native.GetWindowRect(window, out current)) return false;
-            movementSource = source; movementDestination = target; movementTopology = true;
-            var before = MoveApi.Capture(window);
-            // Every native mutation needs a usable recovery snapshot, including
-            // visible windows. A rejected move must leave the earlier move intact.
-            if (before == null) return false;
-            if (shelfSelection != null && (before.Process != shelfSelection.Process || before.ProcessStarted != shelfSelection.ProcessStarted)) return false;
-            if (thumbnailSelection != null && (before.Window != thumbnailSelection.Window || before.Process != thumbnailSelection.Owner ||
-                before.ProcessStarted != thumbnailSelection.Started || !ThumbnailWindowIsCurrent(thumbnailSelection) ||
-                !IsCurrentForeground(window))) return false;
-            movementBefore = before; EnsureMovementCurrent();
-            if (fullscreen) {
-                ShelfWindow identity;
-                if (!WindowShelfCatalog.TryReadWindow(window, true, out identity) || identity.Process != before.Process || identity.ProcessStarted != before.ProcessStarted ||
-                    (shelfSelection != null && !WindowShelfPolicy.SameWindow(shelfSelection, identity))) return false;
-                before.FullscreenBounds = fullscreenBounds;
-                bool recorded = false;
-                if (IsIconic(window)) {
-                    // Restore only after the shared gate and recovery capture.
-                    // WINDOWPLACEMENT retains source restore geometry; subsequent
-                    // positioning requests the full destination bounds, never a
-                    // work-area resize of a minimized fullscreen app.
-                    var restore = before.Placement;
-                    restore.ShowCommand = restore.ShowCommand == 3 ? 3 : 4;
-                    if (!PlaceWindow(window, ref restore)) return false;
-                    RememberMove(before, ref recorded);
-                    while (IsIconic(window)) {
-                        EnsureMovementCurrent(); Application.DoEvents();
-                        EnsureMovementCurrent(); System.Threading.Thread.Sleep(5);
-                    }
-                }
-                // Use the unchanged worker/coordinator and the same identity/deadline
-                // authorization as every native move; only the requested bounds differ.
-                var bounds = target.Monitor;
-                bool fullMoved = PositionWindow(window, IntPtr.Zero, bounds.Left, bounds.Top, bounds.Right - bounds.Left, bounds.Bottom - bounds.Top,
-                    SwpNoActivate | SwpNoOwnerZOrder | SwpNoZOrder);
-                if (fullMoved) {
-                    RememberMove(before, ref recorded);
-                    FocusWindow(window);
-                    StartFullscreenObservation(identity, target);
-                }
-                return fullMoved;
-            }
-            if (shelfSelection != null && ShelfMinimizes.RestoreMaximized(shelfSelection, ExcludedApps))
-                before.Placement.ShowCommand = 3;
-            bool moved;
-            bool remembered = false;
-            bool wasMinimized = IsIconic(window);
-            bool wasMaximized = IsZoomed(window);
-            bool shouldBeMaximized = wasMaximized;
-            if (wasMinimized || wasMaximized) {
-                Native.Rect normalScreen;
-                var placement = MapRestorePlacement(window, before.Placement, source, target, out normalScreen);
-                shouldBeMaximized = placement.ShowCommand == 3;
-                if (!wasMinimized) {
-                    if (!PositionWindow(window, IntPtr.Zero, target.Work.Left, target.Work.Top,
-                        target.Work.Right - target.Work.Left, target.Work.Bottom - target.Work.Top,
-                        SwpNoActivate | SwpNoOwnerZOrder | SwpNoZOrder)) return false;
-                    RememberMove(before, ref remembered);
-                }
-                if (hidden && !AuthorizedHiddenMinimize(shelfSelection)) return false;
-                moved = PlaceWindow(window, ref placement);
-                if (moved) RememberMove(before, ref remembered);
-                // Some apps reapply their own floating bounds during the normal restore.
-                // Complete this move once after restoration; never unmaximize a restore.
-                Native.Rect restoredBounds;
-                if (moved && wasMinimized && placement.ShowCommand == 1 && !IsIconic(window) && !IsZoomed(window) &&
-                    Native.GetWindowRect(window, out restoredBounds) && !AreaPolicy.Equal(restoredBounds, normalScreen))
-                    moved = PositionWindow(window, IntPtr.Zero, normalScreen.Left, normalScreen.Top,
-                        normalScreen.Right - normalScreen.Left, normalScreen.Bottom - normalScreen.Top,
-                        SwpNoActivate | SwpNoOwnerZOrder | SwpNoZOrder);
-            } else {
-                bool arranged = before.ArrangedBounds.HasValue;
-                bool relative = ScaleWindowSizeToMonitor;
-                // Keep the source geometry and identity from the same capture.
-                if (relative && before.VisibleBounds.HasValue) current = before.VisibleBounds.Value;
-                Native.Rect visible;
-                // This process is PerMonitorV2: GetWindowRect and DWM bounds are physical
-                // screen pixels. Never use minimized/maximized DWM bounds for restore geometry.
-                bool verifiedFrame = Native.DwmGetWindowAttribute(window, 9, out visible, Marshal.SizeOf(typeof(Native.Rect))) == 0 &&
-                    ValidVisibleFrame(current, visible);
-                if (!verifiedFrame)
-                    visible = current;
-                ReturnPlacement continued = null;
-                Native.Rect mapped;
-                Native.MonitorInfo originNow;
-                if (relative && previousMove != null && previousMove.HasRelativeAnchor &&
-                    Native.TryMonitor(previousMove.Before.Monitor.Device, out originNow) &&
-                    ReturnPlacement.TryMapRelative(previousMove, before, current, visible, target, originNow, out mapped)) {
-                    continued = previousMove;
-                } else if (!ReturnPlacement.Take(ref previousMove, before, current, target, ScaleWindowSizeToMonitor, out mapped))
-                    mapped = MapFramedWindow(current, visible, source.Work, target.Work, ScaleWindowSizeToMonitor, arranged);
-                moved = PositionOrdinaryWindow(window, mapped, before);
-                if (moved) {
-                    RememberMove(before, ref remembered);
-                    if (relative) CompleteRelativeMove(window, continued, before, current, visible, mapped, source, target);
-                    else {
-                        Native.Rect actual;
-                        var after = MoveApi.Capture(window);
-                        EnsureMovementCurrent();
-                        if (foregroundHook != IntPtr.Zero && verifiedFrame && ReturnPlacement.SameMonitor(before.Monitor, source) &&
-                            Native.GetWindowRect(window, out actual))
-                            lastMove = ReturnPlacement.Create(before, after, current, visible, mapped, actual, target, ScaleWindowSizeToMonitor, arranged);
-                    }
-                }
-            }
-            if (!moved) return false;
-            EnsureMovementCurrent();
-            if (Native.MonitorFromWindow(window, MonitorDefaultNearest) != targetMonitor ||
-                !IsWindowVisible(window) || IsIconic(window) || IsZoomed(window) != shouldBeMaximized ||
-                NativeProcessIdentity.Started(before.Process) != before.ProcessStarted)
-                return MoveNotConfirmed();
-            // Explorer's activation usually carried through the nonactivating move.
-            if (!fromTaskbar || foregroundWindow() != window) FocusWindow(window);
-            return true;
-        }
-
-        WindowHistory.Placement MapRestorePlacement(IntPtr window, WindowHistory.Placement placement, Native.MonitorInfo source,
-            Native.MonitorInfo target, out Native.Rect normalScreen)
-        {
-            // WINDOWPLACEMENT uses workspace coordinates for ordinary app windows.
-            var normal = placement.NormalPosition;
-            Offset(ref normal, source.Work.Left - source.Monitor.Left, source.Work.Top - source.Monitor.Top);
-            normalScreen = MapWindow(normal, source.Work, target.Work);
-            var settings = SettingsForm.IsSettingsWindow(window) && IsIconic(window) ? Control.FromHandle(window) as SettingsForm : null;
-            if (settings != null && !settings.InvokeRequired) {
-                var minimum = settings.MinimumSize;
-                if (normalScreen.Right - normalScreen.Left < minimum.Width || normalScreen.Bottom - normalScreen.Top < minimum.Height) {
-                    normalScreen.Right = Math.Max(normalScreen.Right, normalScreen.Left + minimum.Width);
-                    normalScreen.Bottom = Math.Max(normalScreen.Bottom, normalScreen.Top + minimum.Height);
-                    Native.Rect fitted;
-                    if (TryFitMovedWindow(normalScreen, normalScreen, target.Work, out fitted)) normalScreen = fitted;
-                }
-            }
-            normal = normalScreen;
-            Offset(ref normal, target.Monitor.Left - target.Work.Left, target.Monitor.Top - target.Work.Top);
-            placement.NormalPosition = normal;
-            placement.MaxPosition = new WindowHistory.Point { X = -1, Y = -1 };
-            return placement;
-        }
-
-        // Explorer is already restoring this exact Settings window. Stage its restore
-        // rectangle while iconic, leaving foreground and show state to Explorer.
-        internal void StageSettingsRestore(SettingsForm form, IntPtr destination)
-        {
-            var window = form.Handle;
-            if (!SettingsForm.IsSettingsWindow(window) || form.InvokeRequired || !IsIconic(window)) return;
-            var before = MoveApi.Capture(window);
-            var target = new Native.MonitorInfo { Size = Marshal.SizeOf(typeof(Native.MonitorInfo)) };
-            if (before == null || !Native.GetMonitorInfo(destination, ref target) || before.Monitor.Device == target.Device) return;
-            Native.Rect normal;
-            var placement = MapRestorePlacement(window, before.Placement, before.Monitor, target, out normal);
-            var bounds = System.Drawing.Rectangle.FromLTRB(normal.Left, normal.Top, normal.Right, normal.Bottom);
-            var previous = form.RestoreBounds;
-            bool maximized = placement.ShowCommand == 3;
-            placement.ShowCommand = 7; // SW_SHOWMINNOACTIVE
-            form.Bounds = bounds;
-            if (!WindowHistory.SetWindowPlacement(window, ref placement)) { form.Bounds = previous; return; }
-            StopProcessing();
-            form.ExpectNativeRestore(bounds, maximized, before.Monitor, target, delegate {
-                if (disposed || !SettingsForm.IsSettingsWindow(window)) return;
-                var current = WindowHistory.ReadPlacement(window);
-                if (IsIconic(window) && current.HasValue && AreaPolicy.Equal(current.Value.NormalPosition, placement.NormalPosition)) {
-                    // Windows abandoned this restore. Revert only our still-pending placement.
-                    var rollback = before.Placement;
-                    rollback.ShowCommand = 7;
-                    form.Bounds = previous;
-                    if (!WindowHistory.SetWindowPlacement(window, ref rollback)) form.Bounds = bounds;
-                }
-                var after = MoveApi.Capture(window);
-                bool reachedDestination = RestoredOnMonitor(window, destination);
-                var outcome = ObserveSettingsRestore(before, after, target, reachedDestination, IsZoomed(window));
-                if (outcome == SettingsRestoreOutcome.Moved || outcome == SettingsRestoreOutcome.Changed) {
-                    history.Remember(before);
-                    lastMove = null;
-                }
-                LastStatus = outcome == SettingsRestoreOutcome.Moved ? "Moved Settings to the selected monitor" :
-                    outcome == SettingsRestoreOutcome.Changed ? "Settings restore did not reach the requested display and state; Undo is available" :
-                    "Settings restore to the selected monitor could not be confirmed";
-            });
-        }
-
-        internal enum SettingsRestoreOutcome { Unconfirmed, Changed, Moved }
-
-        internal static SettingsRestoreOutcome ObserveSettingsRestore(WindowHistory.Entry before, WindowHistory.Entry after,
-            Native.MonitorInfo target, bool restoredOnDestination, bool maximized)
-        {
-            if (after == null || after.Window != before.Window || after.Process != before.Process ||
-                after.ProcessStarted != before.ProcessStarted) return SettingsRestoreOutcome.Unconfirmed;
-            bool expectedMaximized = before.Placement.ShowCommand == 3;
-            if (restoredOnDestination && maximized == expectedMaximized && ReturnPlacement.SameMonitor(after.Monitor, target))
-                return SettingsRestoreOutcome.Moved;
-            // The native click can restore Settings normally on the source display
-            // even when our move failed. Only a changed placement needs move Undo.
-            if (!String.Equals(after.Monitor.Device, before.Monitor.Device, StringComparison.OrdinalIgnoreCase) ||
-                !AreaPolicy.Equal(after.Placement.NormalPosition, before.Placement.NormalPosition) ||
-                (after.Placement.ShowCommand == 3) != expectedMaximized)
-                return SettingsRestoreOutcome.Changed;
-            return SettingsRestoreOutcome.Unconfirmed;
-        }
-
-        bool PositionOrdinaryWindow(IntPtr window, Native.Rect bounds, WindowHistory.Entry before)
-        {
-            const uint flags = SwpNoActivate | SwpNoOwnerZOrder | SwpNoZOrder;
-            bool accepted = PositionWindow(window, IntPtr.Zero, bounds.Left, bounds.Top,
-                bounds.Right - bounds.Left, bounds.Bottom - bounds.Top, flags);
-            if (!OrdinaryPositionUnchanged(before)) return accepted;
-            if (accepted) {
-                // The native request finished but the window kept every part of
-                // its original placement. Retry once in this movement's budget.
-                accepted = PositionWindow(window, IntPtr.Zero, bounds.Left, bounds.Top,
-                    bounds.Right - bounds.Left, bounds.Bottom - bounds.Top, flags);
-                if (!OrdinaryPositionUnchanged(before)) return accepted;
-            }
-            // There is no mutation to undo. Ambiguous or partial observations
-            // never reach this path, so the recovery entry is retained for those.
-            movementMayHaveChanged = false;
-            return MoveNotConfirmed();
-        }
-
-        bool OrdinaryPositionUnchanged(WindowHistory.Entry before)
-        {
-            if (!before.IsNormal || !before.VisibleBounds.HasValue) return false;
-            var after = MoveApi.Capture(before.Window);
-            EnsureMovementCurrent();
-            if (after == null || !after.IsNormal || !after.VisibleBounds.HasValue || !IsWindowVisible(before.Window) ||
-                after.Window != before.Window || after.Process != before.Process || after.ProcessStarted != before.ProcessStarted ||
-                !ReturnPlacement.SameMonitor(before.Monitor, after.Monitor) ||
-                !AreaPolicy.Equal(before.VisibleBounds.Value, after.VisibleBounds.Value) ||
-                before.ArrangedBounds.HasValue != after.ArrangedBounds.HasValue ||
-                (before.ArrangedBounds.HasValue && !AreaPolicy.Equal(before.ArrangedBounds.Value, after.ArrangedBounds.Value)))
-                return false;
-            var prior = before.Placement;
-            var read = after.Placement;
-            return prior.ShowCommand == read.ShowCommand && prior.Flags == read.Flags &&
-                prior.MinPosition.X == read.MinPosition.X && prior.MinPosition.Y == read.MinPosition.Y &&
-                prior.MaxPosition.X == read.MaxPosition.X && prior.MaxPosition.Y == read.MaxPosition.Y &&
-                AreaPolicy.Equal(prior.NormalPosition, read.NormalPosition);
-        }
-
-        bool MoveNotConfirmed()
-        {
-            preserveMoveStatus = true;
-            LastStatus = "The app did not reach the selected display";
-            return false;
-        }
-
-        void CompleteRelativeMove(IntPtr window, ReturnPlacement continued, WindowHistory.Entry before, Native.Rect original,
-            Native.Rect originalVisible, Native.Rect requested, Native.MonitorInfo source, Native.MonitorInfo target)
-        {
-            WindowHistory.Entry after;
-            Native.Rect actual, visible;
-            if (!ObserveRelativeMove(window, before, out after, out actual, out visible)) return;
-            bool onTarget = ReturnPlacement.SameMonitor(after.Monitor, target);
-            bool atRequestedOrigin = actual.Left == requested.Left && actual.Top == requested.Top &&
-                OverlapsWorkArea(visible, target.Work);
-            Native.Rect fitted;
-            if ((onTarget || atRequestedOrigin) && TryFitMovedWindow(actual, visible, target.Work, out fitted)) {
-                // Keep the size the app actually accepted. This uses the same
-                // bounded worker, deadline, and Undo snapshot as the first move.
-                Native.Rect latest;
-                if (Native.GetWindowRect(window, out latest) && AreaPolicy.Equal(latest, actual))
-                    PositionWindow(window, IntPtr.Zero, fitted.Left, fitted.Top, fitted.Right - fitted.Left, fitted.Bottom - fitted.Top,
-                        SwpNoActivate | SwpNoOwnerZOrder | SwpNoZOrder);
-                if (!ObserveRelativeMove(window, before, out after, out actual, out visible)) return;
-            }
-            if (ReturnPlacement.SameMonitor(before.Monitor, source))
-                lastMove = ReturnPlacement.CreateRelative(continued, before, after, original, originalVisible, actual, visible, target);
-            if (!ValidVisibleFrame(target.Work, visible)) {
-                preserveMoveStatus = true;
-                LastStatus = "The app did not fit within this display; Undo is available";
-            }
-        }
-
-        bool ObserveRelativeMove(IntPtr window, WindowHistory.Entry before, out WindowHistory.Entry after,
-            out Native.Rect actual, out Native.Rect visible)
-        {
-            after = MoveApi.Capture(window);
-            EnsureMovementCurrent();
-            actual = visible = new Native.Rect();
-            if (after == null || after.Window != before.Window || after.Process != before.Process ||
-                after.ProcessStarted != before.ProcessStarted || !after.IsNormal || after.FullscreenBounds.HasValue) return false;
-            if (after.VisibleBounds.HasValue) actual = after.VisibleBounds.Value;
-            else if (!Native.GetWindowRect(window, out actual)) return false;
-            if (!ValidVisibleFrame(actual, actual)) return false;
-            if (Native.DwmGetWindowAttribute(window, 9, out visible, Marshal.SizeOf(typeof(Native.Rect))) != 0 || !ValidVisibleFrame(actual, visible))
-                visible = actual;
-            return true;
-        }
-
-        void RememberMove(WindowHistory.Entry before, ref bool remembered)
-        {
-            if (remembered) return;
-            // Preserve recovery as soon as the first native change succeeds. A
-            // later placement/restore correction may fail or throw after that.
-            history.Remember(before);
-            lastMove = null;
-            remembered = true; movementRemembered = true;
-        }
-
-        static void Offset(ref Native.Rect rect, int x, int y)
-        {
-            rect.Left += x; rect.Right += x; rect.Top += y; rect.Bottom += y;
-        }
-
         internal static bool ClickHasSettled(DateTime releasedAt, DateTime now)
         {
             return releasedAt != DateTime.MinValue && now >= releasedAt;
@@ -2163,8 +679,9 @@ namespace TaskbarSelect
 
         internal bool HoldFocusForTaskbarMove(IntPtr foreground)
         {
-            if (foreground == IntPtr.Zero || disposed || !Enabled) return false;
-            if (foreground == taskbarMovingWindow) return true;
+            if (foreground == IntPtr.Zero || disposed) return false;
+            if (foreground == movingWindow) return true;
+            if (!Enabled) return false;
             Click candidate = click;
             if (candidate == null || candidate.TargetMonitor == IntPtr.Zero || ModifiedClick()) return false;
             IntPtr source = Native.MonitorFromWindow(foreground, MonitorDefaultNearest);
@@ -2323,6 +840,58 @@ namespace TaskbarSelect
                 NativeSystemSelectionMatches(candidate, target, window);
         }
 
+        bool TryWaitForOrdinaryRestore(Click candidate, TaskbarTargets.Target target, IntPtr window)
+        {
+            var now = DateTime.UtcNow;
+            if (!OrdinaryRestoreSelection.Fresh(candidate, activatedNativeTime, unchecked((uint)Environment.TickCount), now) ||
+                !OrdinaryRestoreSelection.MatchesButton(candidate, target, window, now) ||
+                GetAncestor(foregroundWindow(), GaRoot) != window || MoveApi.Modifiers() != 0) return false;
+            var identity = NativeProcessIdentity.Read(target.Process);
+            var caller = NativeProcessIdentity.Current;
+            IntPtr source = Native.MonitorFromWindow(window, MonitorDefaultNearest);
+            if (identity.Started <= 0 || !identity.IntegrityAvailable || !caller.IntegrityAvailable ||
+                NativeProcessIdentity.RequiresAdministrator(caller, identity) ||
+                source == IntPtr.Zero || source == candidate.TargetMonitor) return false;
+            candidate.OrdinaryRestore = new OrdinaryRestoreSelection(target, source, identity.Started, activatedNativeTime);
+            ProcessOrdinaryRestore(candidate);
+            return true;
+        }
+
+        void ProcessOrdinaryRestore(Click candidate)
+        {
+            var restore = candidate.OrdinaryRestore;
+            var target = restore.Target;
+            IntPtr window = target.Window;
+            var now = DateTime.UtcNow;
+            if (!restore.Fresh(candidate, unchecked((uint)Environment.TickCount), now)) {
+                gestureDiagnostics.Complete(TaskbarGestureRoute.TimedOut, false, false);
+                StopProcessing(); LastStatus = "Timed out waiting for the app to restore"; return;
+            }
+            uint process; Native.Rect taskbarBounds;
+            if (!restore.ForegroundIsCurrent(GetAncestor(foregroundWindow(), GaRoot)) || MoveApi.Modifiers() != 0 ||
+                !OrdinaryRestoreSelection.MatchesButton(candidate, target, window, now) || !IsWindowVisible(window) ||
+                GetWindowThreadProcessId(window, out process) == 0 || process != target.Process ||
+                NativeProcessIdentity.Started(process) != restore.ProcessStarted || IsExcluded(window) ||
+                Native.MonitorFromWindow(window, MonitorDefaultNearest) != restore.Source ||
+                MonitorFromPoint(candidate.Position, MonitorDefaultNearest) != candidate.TargetMonitor ||
+                MonitorFromPoint(candidate.OrdinaryRelease.Value.Position, MonitorDefaultNearest) != candidate.TargetMonitor ||
+                !Native.GetWindowRect(target.Taskbar, out taskbarBounds) || !AreaPolicy.Equal(taskbarBounds, target.TaskbarBounds)) {
+                gestureDiagnostics.Complete(TaskbarGestureRoute.Cancelled, false, false);
+                StopProcessing(); LastStatus = "Activation changed; kept normal Windows behavior"; return;
+            }
+            if (IsIconic(window)) { LastStatus = "Waiting for the app to restore"; return; }
+            // The original button and activation still own this restore. Consume
+            // the gesture before the move can pump another foreground event.
+            StopProcessing();
+            if (!MatchesApp(candidate, window) || !IsCurrentForeground(window) || MoveApi.Modifiers() != 0) {
+                gestureDiagnostics.Complete(TaskbarGestureRoute.Cancelled, false, false);
+                LastStatus = "Activation changed; kept normal Windows behavior"; return;
+            }
+            bool moved = MoveFromTaskbar(window, candidate.TargetMonitor);
+            gestureDiagnostics.Complete(TaskbarGestureRoute.NativeActivation, moved, false);
+            SetMoveStatus(moved, "Moved the activated window", "The activated window could not be moved");
+        }
+
         internal void ProcessClick()
         {
             if (disposed || movement.Busy) return;
@@ -2389,6 +958,7 @@ namespace TaskbarSelect
                 }
                 return;
             }
+            if (candidate.OrdinaryRestore != null) { ProcessOrdinaryRestore(candidate); return; }
             if (candidate.MinimizedThumbnail != null) {
                 var selection = candidate.MinimizedThumbnail;
                 IntPtr window = selection.Card.Window;
@@ -2609,6 +1179,9 @@ namespace TaskbarSelect
                 StopProcessing();
                 return;
             }
+            // Explorer can publish foreground before a minimized app is
+            // restored. Only an exact verified ordinary button can wait.
+            if (IsIconic(activatedWindow) && TryWaitForOrdinaryRestore(candidate, fallback, activatedWindow)) return;
             if (!IsCurrentForeground(activatedWindow)) {
                 gestureDiagnostics.Complete(TaskbarGestureRoute.Cancelled, false, false);
                 StopProcessing(); LastStatus = "Activation changed; kept normal Windows behavior"; return;

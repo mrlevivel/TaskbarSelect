@@ -8,6 +8,19 @@ namespace TaskbarSelect
 {
     internal static class FocusIndicatorMotionIntegrationTests
     {
+        sealed class PositionObserver : NativeWindow, IDisposable
+        {
+            internal int Requests;
+            internal PositionObserver(IntPtr window) { AssignHandle(window); }
+            protected override void WndProc(ref Message message)
+            {
+                if (message.Msg == 0x46) Requests++; // WM_WINDOWPOSCHANGING
+                base.WndProc(ref message);
+            }
+            public void Dispose() { ReleaseHandle(); }
+        }
+        [DllImport("user32.dll")] static extern bool ShowWindow(IntPtr window, int command);
+
         sealed class OwnedTarget : Form
         {
             protected override bool ShowWithoutActivation { get { return true; } }
@@ -27,6 +40,7 @@ namespace TaskbarSelect
                 int style = FocusIndicatorSurface.ExtendedStyle(target.Handle);
                 Rectangle bounds = target.Bounds;
                 ProgressAndCompletion(target, check);
+                NativeRevealBuffers(target, check);
                 RecolorAndReducedMotion(target, check);
                 StopsAndFailures(target, check);
                 Native.Rect after; Native.GetWindowRect(target.Handle, out after);
@@ -133,11 +147,44 @@ namespace TaskbarSelect
                         "Same-appearance Present at 600ms commits exactly the static border and stops its reveal timer");
                 Bitmap retained = surface.Pixels;
                 clock = 1000;
-                for (int i = 0; i < 10; i++) { surface.Present(visual); surface.AdvanceAnimation(); }
+                using (var observer = new PositionObserver(window)) {
+                    for (int i = 0; i < 10; i++) { surface.Present(visual); surface.AdvanceAnimation(); }
+                    check(observer.Requests == 0, "A visible and correctly stacked idle frame does not request repositioning");
+                    ShowWindow(window, 0);
+                    check(!Native.IsWindowVisible(window), "The owned frame can be hidden independently");
+                    surface.Present(visual);
+                    check(Native.IsWindowVisible(window), "A hidden frame is shown again even with unchanged geometry and z-order");
+                }
                 check(uploads == 5 && surface.RevealStrength == 0 && Object.ReferenceEquals(retained, surface.Pixels) && Object.ReferenceEquals(region, surface.Region) && !surface.AnimationRunning,
                     "Completed idle verifier/timer callbacks reuse the committed bitmap and region without another upload");
                 surface.Dispose(); surface.AdvanceAnimation();
                 check(Clean(surface, window) && uploads == 5, "Disposal cancels motion and late ticks cannot recreate or upload a border");
+            }
+        }
+
+        static void NativeRevealBuffers(OwnedTarget target, Action<bool, string> check)
+        {
+            long clock = 0;
+            var visual = Visual(target, FocusIndicatorMode.InsetEdge);
+            using (var surface = new FocusIndicatorSurface(false, null, delegate { return true; },
+                delegate { return clock; }, delegate { return true; })) {
+                surface.Present(visual);
+                Bitmap buffer = surface.Pixels;
+                check(surface.Uploaded && surface.HasStaging && surface.AnimationRunning && PaintedPixels(buffer) == 0,
+                    "A native reveal starts with a transparent upload and a reusable staging buffer");
+                foreach (int sample in new[] { 30, 165, 420, 510, 600 }) {
+                    clock = sample;
+                    surface.AdvanceAnimation();
+                    bool active = sample < FocusIndicatorMotion.TotalMilliseconds;
+                    using (var expected = FocusIndicatorPaint.Render(visual, surface.RevealProgress, 0, surface.RevealStrength))
+                        check(surface.Uploaded && surface.HasStaging == active && surface.AnimationRunning == active &&
+                            Object.ReferenceEquals(buffer, surface.Pixels) && SamePixels(expected, buffer) && PaintedPixels(buffer) > 0,
+                            "Native reveal retains matching pixels and releases staging on completion at sample " + sample);
+                }
+                clock = 1200;
+                surface.Present(visual);
+                check(!surface.HasStaging && !surface.AnimationRunning && Object.ReferenceEquals(buffer, surface.Pixels),
+                    "A later focus check leaves the settled frame idle with no staging allocation");
             }
         }
 

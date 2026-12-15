@@ -120,14 +120,14 @@ namespace TaskbarSelect
             internal readonly WindowShelfManager Manager;
             internal readonly GhostApp App = new GhostApp { Id = "owned-fixture", Name = "Owned Fixture", AppKey = "exe:owned-fixture", LaunchPath = "never-launched" };
             internal bool Paused, BlankIdentity, UnreadableIdentity;
-            internal int Presented, CatalogReads, Moves, Launches, CancelledMoves;
+            internal int Presented, CatalogReads, Moves, Launches, CancelledMoves, TargetReads;
             internal Display MovedTo;
             internal Func<Display, List<AppRule>, Func<bool>, List<ShelfWindow>> WindowReader;
             internal Fixture()
             {
                 Manager = new WindowShelfManager(delegate { return new List<Display>(); }, delegate { return new List<AppRule>(); },
                     delegate { throw new Exception("Hover movement is forbidden in keyboard search tests"); }, null, delegate { return Settings; },
-                    delegate { CancelledMoves++; }, delegate { return Paused ? new List<Display>() : Connected; },
+                    delegate { CancelledMoves++; }, delegate { TargetReads++; return Paused ? new List<Display>() : Connected; },
                     delegate(ShelfWindow window, Display destination) { Moves++; MovedTo = KeyboardSearchDestination.Copy(destination); return false; });
                 Manager.SearchDpiReader = delegate(Display display) { return Dpis[display.Device]; };
                 Manager.SearchIdentityReader = delegate(Display display) {
@@ -408,6 +408,22 @@ namespace TaskbarSelect
                 assert(fixture.Open(0) && fixture.Presented == 3, "A dismissed keyboard Search can be reopened cleanly");
             }
 
+            using (var fixture = new Fixture()) {
+                assert(fixture.Open(0), "Search snapshot fixture opens without showing a window");
+                var session = fixture.Session;
+                fixture.Connected.RemoveAt(1);
+                fixture.TargetReads = 0;
+                fixture.Manager.Refresh();
+                Poll(fixture.Manager);
+                assert(fixture.TargetReads == 1 && session.Active && session.Targets.Count == 1 &&
+                    KeyboardSearchDestination.Same(session.Targets[0], fixture.Connected[0]),
+                    "Refresh and polling publish exactly the validated display snapshot with one target read");
+                fixture.Settings.ScaleWindowSizeToMonitor = !fixture.Settings.ScaleWindowSizeToMonitor;
+                fixture.Manager.Refresh();
+                assert(!session.Active && fixture.Popup == null,
+                    "Reusing the validated snapshot retains the synchronous settings cancellation fence");
+            }
+
             foreach (int index in new[] { 0, 1 })
                 using (var fixture = new Fixture()) {
                     assert(fixture.Open(index), "Existing-window Search fixture opens on display " + index);
@@ -452,6 +468,7 @@ namespace TaskbarSelect
             }
 
             Action<Settings>[] contextChanges = {
+                s => s.KeyboardShortcutsEnabled = !s.KeyboardShortcutsEnabled,
                 s => s.ScaleWindowSizeToMonitor = !s.ScaleWindowSizeToMonitor,
                 s => s.CloseWindowShortcut = 0,
                 s => s.SearchAppsShortcut = 0,

@@ -5,68 +5,33 @@ using System.Windows.Forms;
 
 namespace TaskbarSelect
 {
-    // Keep real native buttons and labels; only their arrangement is custom.
-    // The status has the full row width and grows for registration failures.
-    internal sealed class ShortcutRow : Panel
+    internal sealed class SettingsHeading : Label
     {
-        readonly Label action;
-        readonly Button binding;
-        readonly Label status;
-        int gap = 12, bottom = 8, keyMinimum = 220, inset = 4;
-
-        internal ShortcutRow(string name, Button editor, Label state)
+        const TextFormatFlags HeadingFlags = TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine |
+            TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding | TextFormatFlags.PreserveGraphicsClipping;
+        readonly string glyph;
+        readonly Font headingFont = new Font("Segoe UI", 10, FontStyle.Bold);
+        internal SettingsHeading(string glyph)
         {
-            Dock = DockStyle.Fill; Margin = Padding.Empty; TabStop = false;
-            action = Ui.Label(name); action.AutoEllipsis = false; action.Dock = DockStyle.None;
-            binding = editor; binding.AutoSize = false; binding.Dock = DockStyle.None;
-            binding.Margin = Padding.Empty;
-            status = state; status.AutoEllipsis = false; status.Dock = DockStyle.None; status.Margin = Padding.Empty;
-            Controls.Add(action); Controls.Add(binding); Controls.Add(status);
+            this.glyph = glyph;
+            Font = headingFont;
+            UseMnemonic = false;
         }
-
-        int KeyWidth(int width)
+        protected override void Dispose(bool disposing)
         {
-            Size text = TextRenderer.MeasureText(binding.Text, binding.Font, Size.Empty,
-                TextFormatFlags.SingleLine | TextFormatFlags.NoPadding | TextFormatFlags.NoPrefix);
-            int icon = binding.Image == null ? 0 : binding.Image.Width + gap;
-            return Math.Min(Math.Max(1, width / 2), Math.Max(keyMinimum, text.Width + icon + gap * 2));
+            base.Dispose(disposing);
+            if (disposing) headingFont.Dispose();
         }
-
-        static int TextHeight(Label label, int width)
+        protected override void OnPaint(PaintEventArgs e)
         {
-            return TextRenderer.MeasureText(String.IsNullOrEmpty(label.Text) ? " " : label.Text,
-                label.Font, new Size(Math.Max(1, width), Int32.MaxValue),
-                TextFormatFlags.WordBreak | TextFormatFlags.NoPrefix).Height;
-        }
-
-        int HeaderHeight(int width)
-        {
-            return Math.Max(binding.Font.Height + binding.Padding.Vertical + inset * 2,
-                Math.Max(binding.MinimumSize.Height + inset * 2, TextHeight(action, width - KeyWidth(width) - gap) + inset * 2));
-        }
-
-        public override Size GetPreferredSize(Size proposedSize)
-        {
-            int width = proposedSize.Width > 0 ? proposedSize.Width : Math.Max(1, Width);
-            return new Size(width, HeaderHeight(width) + TextHeight(status, width) + bottom);
-        }
-
-        protected override void OnLayout(LayoutEventArgs e)
-        {
-            base.OnLayout(e);
-            int width = ClientSize.Width, keys = KeyWidth(width), header = HeaderHeight(width);
-            action.SetBounds(0, 0, Math.Max(1, width - keys - gap), header);
-            binding.SetBounds(Math.Max(0, width - keys), inset, keys, Math.Max(1, header - inset * 2));
-            status.SetBounds(0, header, width, TextHeight(status, width));
-        }
-
-        protected override void ScaleControl(SizeF factor, BoundsSpecified specified)
-        {
-            gap = Math.Max(1, (int)Math.Round(gap * factor.Width));
-            bottom = Math.Max(1, (int)Math.Round(bottom * factor.Height));
-            keyMinimum = Math.Max(1, (int)Math.Round(keyMinimum * factor.Width));
-            inset = Math.Max(1, (int)Math.Round(inset * factor.Height));
-            base.ScaleControl(factor, specified);
+            int inset = 0;
+            if (glyph.Length != 0) {
+                inset = (int)Math.Round(24 * DeviceDpi / 96f);
+                using (var icon = new Font("Segoe MDL2 Assets", 11))
+                    TextRenderer.DrawText(e.Graphics, glyph, icon, ClientRectangle, Ui.Accent, HeadingFlags);
+            }
+            var bounds = new Rectangle(inset, 0, Math.Max(1, Width - inset), Height);
+            TextRenderer.DrawText(e.Graphics, Text, Font, bounds, Ui.Text, HeadingFlags);
         }
     }
 

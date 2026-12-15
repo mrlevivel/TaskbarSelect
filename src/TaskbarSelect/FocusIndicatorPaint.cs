@@ -52,6 +52,8 @@ namespace TaskbarSelect
         {
             readonly double center, top, right, bottom, radius, topLength, sideLength, arc;
             internal readonly double HalfLength;
+            internal double CornerDistance(double along)
+            { return Math.Abs(Math.Min(along, HalfLength - along) - topLength - arc / 2); }
             internal Perimeter(Rectangle frame, int thickness, int corner)
             {
                 double inset = thickness / 2.0;
@@ -65,6 +67,14 @@ namespace TaskbarSelect
             {
                 // Both branches start at top center and meet at bottom center.
                 x = center + Math.Abs(x - center);
+                // A projection onto a straight edge is final when it is closer
+                // than even the start of either corner. Keep the exact curved
+                // calculation below for corners and ties between branches.
+                double toTop = Math.Abs(y - top), toBottom = Math.Abs(y - bottom);
+                if (right - radius - x > Math.Min(toTop, toBottom))
+                    return toTop <= toBottom ? x - center : topLength + arc * 2 + sideLength + right - radius - x;
+                if (Math.Min(y - top - radius, bottom - radius - y) > Math.Abs(x - right))
+                    return topLength + arc + y - top - radius;
                 double best = Double.MaxValue, distance = 0;
                 double px = Clamp(x, center, right - radius);
                 Choose(x, y, px, top, px - center, ref best, ref distance);
@@ -136,7 +146,7 @@ namespace TaskbarSelect
             return Math.Min(alpha, Math.Max(current, tinted));
         }
         internal static bool Premium(FocusIndicatorVisual visual)
-        { return visual != null && (visual.Lighting == FocusLightingMode.Illuminated || visual.Lighting == FocusLightingMode.EnergyFlow); }
+        { return visual != null && FocusAppearance.UsesLightingRenderer(visual.Lighting); }
         internal static void Validate(FocusIndicatorVisual visual)
         {
             if (visual == null || visual.Target == null || !FocusIndicatorVisual.Valid(visual.Bounds) ||
@@ -205,17 +215,30 @@ namespace TaskbarSelect
         }
         internal static Bitmap Render(FocusIndicatorVisual visual, double progress = 1)
         { return RenderCore(visual, progress, 0); }
-        static Bitmap RenderCore(FocusIndicatorVisual visual, double progress, double revealStrength)
+        // Caller retains ownership. This is only for another animation sample
+        // of the same surface with unchanged geometry and monitor clipping.
+        internal static Bitmap RenderReuse(FocusIndicatorVisual visual, double progress, double revealStrength, Bitmap buffer)
+        {
+            if (visual == null || visual.PinCorner || visual.PinRail || Premium(visual) || buffer == null ||
+                buffer.Size != visual.Bounds.Size || buffer.PixelFormat != PixelFormat.Format32bppPArgb)
+                throw new ArgumentException("Incompatible focus animation buffer.");
+            return RenderCore(visual, progress, revealStrength, buffer);
+        }
+        static Bitmap RenderCore(FocusIndicatorVisual visual, double progress, double revealStrength, Bitmap buffer = null)
         {
             if (visual != null && visual.PinCorner) return PinnedCornerPaint.Render(visual);
             if (visual != null && visual.PinRail) return PinnedRailPaint.Render(visual);
             if (Premium(visual)) return Render(visual, progress, 0, revealStrength);
             Validate(visual); progress = NormalizeProgress(progress);
             revealStrength = NormalizeRevealStrength(revealStrength);
-            var image = ShelfPaint.Canvas(visual.Bounds.Size, Math.Max(96, Math.Min(768, visual.Target.Dpi)));
+            var image = buffer ?? ShelfPaint.Canvas(visual.Bounds.Size, Math.Max(96, Math.Min(768, visual.Target.Dpi)));
             try {
-                using (Graphics graphics = Graphics.FromImage(image)) {
-                    graphics.CompositingMode = CompositingMode.SourceCopy; graphics.Clear(Color.Transparent);
+                // Every pixel in every scan is overwritten below, including the
+                // transparent pixels ahead of the reveal. The interior stays clear.
+                if (buffer == null || progress == 0) {
+                    using (Graphics graphics = Graphics.FromImage(image)) {
+                        graphics.CompositingMode = CompositingMode.SourceCopy; graphics.Clear(Color.Transparent);
+                    }
                 }
                 if (progress == 0) return image;
                 Rectangle frame = LocalFrame(visual); int corner = Corner(visual);
@@ -256,7 +279,7 @@ namespace TaskbarSelect
                     }
                 } finally { image.UnlockBits(data); }
                 return image;
-            } catch { image.Dispose(); throw; }
+            } catch { if (buffer == null) image.Dispose(); throw; }
         }
         internal static Bitmap Render(FocusIndicatorVisual visual, double progress, double phase)
         { return Render(visual, progress, phase, 0); }
@@ -395,6 +418,11 @@ namespace TaskbarSelect
             internal int Base, Bright, Plain;
             internal float Along, RevealStart, RevealEnd, RevealDistanceDip, Quiet;
         }
+        struct LightSample
+        {
+            internal int Base, Bright;
+            internal bool Ready;
+        }
         struct Band
         {
             internal int Left, Right, Row, Entry;
@@ -425,18 +453,26 @@ namespace TaskbarSelect
                 var outer = new FocusIndicatorPaint.RoundBox(frame, 0, corner);
                 var perimeter = new FocusIndicatorPaint.Perimeter(frame, visual.Thickness, corner);
                 halfLengthDip = perimeter.HalfLength / (Math.Max(96, Math.Min(768, visual.Target.Dpi)) / 96.0);
-                var pixelList = new List<Entry>(); var bandList = new List<Band>();
+                int count = 0;
+                var bandList = new List<Band>();
                 using (Region shape = FocusIndicatorPaint.Shape(visual)) using (var matrix = new Matrix()) {
                     foreach (RectangleF scan in shape.GetRegionScans(matrix)) {
                         int left = Math.Max(0, (int)Math.Floor(scan.Left)), right = Math.Min(image.Width, (int)Math.Ceiling(scan.Right));
                         int top = Math.Max(0, (int)Math.Floor(scan.Top)), bottom = Math.Min(image.Height, (int)Math.Ceiling(scan.Bottom));
                         for (int y = top; y < bottom; y++) {
-                            bandList.Add(new Band(left, right, y, pixelList.Count));
-                            for (int x = left; x < right; x++) pixelList.Add(Cache(x, y, outer, perimeter, frame));
+                            if (right <= left) continue;
+                            bandList.Add(new Band(left, right, y, count));
+                            count = checked(count + right - left);
                         }
                     }
                 }
-                entries = pixelList.ToArray(); bands = bandList.ToArray(); row = new int[image.Width];
+                entries = new Entry[count]; bands = bandList.ToArray(); row = new int[image.Width];
+                var samples = new LightSample[4 * (visual.GlowWidth + visual.Thickness + 2)];
+                foreach (Band band in bands) {
+                    int at = band.Entry;
+                    for (int x = band.Left; x < band.Right; x++)
+                        entries[at++] = Cache(x, band.Row, outer, perimeter, frame, samples);
+                }
             } catch { image.Dispose(); image = null; throw; }
         }
         static double[] MakeSweep()
@@ -461,21 +497,27 @@ namespace TaskbarSelect
         { return Math.Max(lower, Math.Min(upper, value)); }
         static double Mix(double first, double second, double amount)
         { return first + (second - first) * amount; }
-        Entry Cache(int x, int y, FocusIndicatorPaint.RoundBox outer, FocusIndicatorPaint.Perimeter perimeter, Rectangle frame)
+        static LightSample SampleLight(FocusIndicatorVisual visual, int x, int y, FocusIndicatorPaint.RoundBox outer)
         {
             double baseAlpha = 0, baseRed = 0, baseGreen = 0, baseBlue = 0;
             double brightAlpha = 0, brightRed = 0, brightGreen = 0, brightBlue = 0;
             double scale = Math.Max(96, Math.Min(768, visual.Target.Dpi)) / 96.0;
             Color accent = visual.AccentColor, neutral = FocusAppearance.Neutral(visual.Dark);
             bool accentOutline = visual.Finish == FocusFrameFinish.AccentOutline;
+            bool quiet = visual.Lighting == FocusLightingMode.Settle;
+            bool corners = visual.Lighting == FocusLightingMode.Corners;
             // A lit accent stays one DIP wide, with a modest continuous light
             // and a localized brighter head. The earlier headroom-only lift was
             // invisible on already-bright presets; a tinted light reflection
             // gives every accent a readable moving highlight instead.
-            double tint = visual.Mode == FocusIndicatorMode.MutedFrame ? .84 : .93;
+            double tint = corners ? 1 : quiet ? (visual.Dark ? .62 : .81) : visual.Mode == FocusIndicatorMode.MutedFrame ? .84 : .93;
             double bodyRed = Mix(neutral.R, accent.R, tint), bodyGreen = Mix(neutral.G, accent.G, tint), bodyBlue = Mix(neutral.B, accent.B, tint);
             int peak = Math.Min(accentOutline ? (visual.Dark ? 132 : 108) : (visual.Dark ? 96 : 68), (int)visual.GlowColor.A);
             int headPeak = accentOutline ? (visual.Dark ? 220 : 190) : peak;
+            if (quiet || corners) {
+                peak = Math.Min(peak, corners ? 12 : 35);
+                headPeak = corners ? 180 : 175;
+            }
             bool horizontal = x >= outer.Left + outer.Radius && x + 1 <= outer.Right - outer.Radius;
             bool vertical = y >= outer.Top + outer.Radius && y + 1 <= outer.Bottom - outer.Radius;
             int across = horizontal || vertical ? 1 : Samples;
@@ -487,21 +529,25 @@ namespace TaskbarSelect
                 if (distance <= 0 && distance > -visual.Thickness) {
                     alpha = 255;
                     if (accentOutline) {
-                        red = Mix(accent.R, 250, .22); green = Mix(accent.G, 252, .22); blue = Mix(accent.B, 255, .22); lit = .80;
+                        double tintLight = quiet || corners ? 0 : .22;
+                        red = Mix(accent.R, 250, tintLight); green = Mix(accent.G, 252, tintLight); blue = Mix(accent.B, 255, tintLight); lit = .80;
                     }
                     else {
                         double ridgeDistance = (-distance - .34 * scale) / (.30 * scale);
                         double ridge = .62 * Math.Exp(-.5 * ridgeDistance * ridgeDistance);
+                        if (quiet || corners) ridge *= .38;
                         // A fine pale ridge and a colored inner body give the
                         // existing muted edge restrained depth.
                         red = Mix(bodyRed, 250, ridge); green = Mix(bodyGreen, 252, ridge); blue = Mix(bodyBlue, 255, ridge);
                         lit = .68;
                     }
+                    if (quiet || corners) lit = .84;
                 } else if (distance > 0 && visual.GlowWidth > 0 && distance < visual.GlowWidth) {
                     double remaining = 1 - distance / visual.GlowWidth;
                     alpha = peak * remaining * remaining;
                     red = accent.R; green = accent.G; blue = accent.B; lit = .42;
-                    if (accentOutline) { headAlpha = headPeak * remaining * remaining; lit = .16; }
+                    if (quiet || corners) { headAlpha = headPeak * remaining * remaining; lit = .72; }
+                    else if (accentOutline) { headAlpha = headPeak * remaining * remaining; lit = .16; }
                 }
                 if (headAlpha == 0) headAlpha = alpha;
                 baseAlpha += alpha; baseRed += alpha * red / 255; baseGreen += alpha * green / 255; baseBlue += alpha * blue / 255;
@@ -510,8 +556,30 @@ namespace TaskbarSelect
                 brightGreen += headAlpha * Mix(green, 252, lit) / 255;
                 brightBlue += headAlpha * Mix(blue, 255, lit) / 255;
             }
-            int pixel = Pack(baseAlpha / total, baseRed / total, baseGreen / total, baseBlue / total);
-            int bright = Pack(brightAlpha / total, brightRed / total, brightGreen / total, brightBlue / total);
+            return new LightSample { Ready = true,
+                Base = Pack(baseAlpha / total, baseRed / total, baseGreen / total, baseBlue / total),
+                Bright = Pack(brightAlpha / total, brightRed / total, brightGreen / total, brightBlue / total) };
+        }
+        static LightSample EdgeLight(FocusIndicatorVisual visual, int x, int y, FocusIndicatorPaint.RoundBox outer, Rectangle frame, LightSample[] samples)
+        {
+            // Only the distance across a straight edge affects its light.
+            // Leave corners and the whole diagonal transition to the sampler.
+            int left = x - frame.Left, right = frame.Right - 1 - x;
+            int top = y - frame.Top, bottom = frame.Bottom - 1 - y;
+            int dx = Math.Min(left, right), dy = Math.Min(top, bottom);
+            int stride = samples.Length / 4;
+            int depth = Math.Min(dx, dy) + visual.GlowWidth;
+            if (depth < 0 || depth >= stride || Math.Max(dx, dy) < Math.Max(outer.Radius, visual.Thickness + 2))
+                return SampleLight(visual, x, y, outer);
+            int side = dy < dx ? (top <= bottom ? 0 : 1) : (left <= right ? 2 : 3);
+            int index = side * stride + depth;
+            if (!samples[index].Ready) samples[index] = SampleLight(visual, x, y, outer);
+            return samples[index];
+        }
+        Entry Cache(int x, int y, FocusIndicatorPaint.RoundBox outer, FocusIndicatorPaint.Perimeter perimeter,
+            Rectangle frame, LightSample[] samples)
+        {
+            double scale = Math.Max(96, Math.Min(768, visual.Target.Dpi)) / 96.0;
             double center = perimeter.Distance(x + .5, y + .5), low = Double.MaxValue, high = 0;
             for (int sx = 0; sx <= 1; sx++) for (int sy = 0; sy <= 1; sy++) {
                 double at = perimeter.Distance(x + sx, y + sy); low = Math.Min(low, at); high = Math.Max(high, at);
@@ -525,9 +593,46 @@ namespace TaskbarSelect
                 var inner = new FocusIndicatorPaint.RoundBox(frame, visual.Thickness, Math.Max(0, FocusIndicatorPaint.Corner(visual) - visual.Thickness));
                 plain = FocusIndicatorPaint.UnlitPixel(x, y, outer, middle, inner, visual, null, 1);
             }
-            return new Entry { Base = pixel, Bright = bright, Plain = plain, Quiet = (float)quiet, Along = (float)(NormalizePhase(clockwise) * SweepSteps),
+            double along = NormalizePhase(clockwise) * SweepSteps;
+            if (visual.Lighting == FocusLightingMode.Corners)
+                along = 1 - FocusLightPass.Smooth((perimeter.CornerDistance(center) / scale - 7) / 37);
+            var light = Stroke(visual, x, y, outer, frame, samples, (float)along);
+            return new Entry { Base = light.Base, Bright = light.Bright, Plain = plain, Quiet = (float)quiet, Along = (float)along,
                 RevealStart = (float)(low / perimeter.HalfLength), RevealEnd = (float)(high / perimeter.HalfLength),
                 RevealDistanceDip = (float)(center / scale) };
+        }
+        static LightSample Stroke(FocusIndicatorVisual value, int x, int y, FocusIndicatorPaint.RoundBox outer,
+            Rectangle frame, LightSample[] samples, float along)
+        {
+            var light = EdgeLight(value, x, y, outer, frame, samples);
+            if (value.Lighting == FocusLightingMode.Corners && along < 1) {
+                // Keep one DIP along each side and the full stroke at the bends.
+                bool inner = outer.ExteriorDistance(x + .5, y + .5) < -value.OuterThickness;
+                double dim = (1.0 - along) * (inner ? 1 : value.Dark ? .45 : .38);
+                light.Base = FocusIndicatorPaint.BlendReserved(light.Base, 0, dim);
+                light.Bright = FocusIndicatorPaint.BlendReserved(light.Bright, 0, dim);
+            }
+            return light;
+        }
+        // A picker drag changes only light samples. The two illustrated
+        // windows keep their perimeter geometry, coverage and pixel buffers.
+        // Never mutate the cache of an actual window or a reserved pin.
+        internal void RecolorSample(FocusIndicatorVisual next)
+        {
+            if (image == null || !visual.SameShape(next) || visual.Target.Identity != null || next.Target.Identity != null ||
+                visual.ReservedPinCorner || next.Mode != visual.Mode || next.Lighting != visual.Lighting || next.Finish != visual.Finish)
+                throw new InvalidOperationException("Only the color of an existing preview frame can change.");
+            var frame = FocusIndicatorPaint.LocalFrame(next);
+            var outer = new FocusIndicatorPaint.RoundBox(frame, 0, FocusIndicatorPaint.Corner(next));
+            var samples = new LightSample[4 * (next.GlowWidth + next.Thickness + 2)];
+            foreach (Band band in bands) {
+                int at = band.Entry;
+                for (int x = band.Left; x < band.Right; x++, at++) {
+                    var light = Stroke(next, x, band.Row, outer, frame, samples, entries[at].Along);
+                    entries[at].Base = light.Base;
+                    entries[at].Bright = light.Bright;
+                }
+            }
         }
         static int Pack(double alpha, double red, double green, double blue)
         {
@@ -537,20 +642,24 @@ namespace TaskbarSelect
             int b = Math.Max(0, Math.Min(a, (int)Math.Floor(blue + .5)));
             return unchecked((int)((uint)a << 24 | (uint)r << 16 | (uint)g << 8 | (uint)b));
         }
-        int Pixel(Entry entry, double progress, double phase, bool energy, double revealStrength)
+        int Pixel(ref Entry entry, double progress, double phase, ref FocusLightPass pass, double revealStrength)
         {
             if ((entry.Base == 0 && entry.Plain == 0) || progress == 0 || progress < entry.RevealStart) return 0;
             double coverage = progress >= entry.RevealEnd || progress == 1 ? 1 :
                 Clamp((progress - entry.RevealStart) / Math.Max(.000000001, entry.RevealEnd - entry.RevealStart), 0, 1);
             double shine = 0;
-            if (energy) {
+            if (visual.Lighting == FocusLightingMode.EnergyFlow) {
                 double at = phase - entry.Along;
                 if (at < 0) at += SweepSteps;
                 if (at >= SweepSteps) at -= SweepSteps;
                 int index = (int)at; double fraction = at - index;
                 shine = Mix(sweep[index], sweep[index + 1], fraction);
-            }
-            int pixel = Pack(Mix((uint)entry.Base >> 24, (uint)entry.Bright >> 24, shine) * coverage,
+            } else if (visual.Lighting != FocusLightingMode.Illuminated)
+                shine = pass.Weight(entry.RevealDistanceDip, entry.Along);
+            // Each packed channel is an integer in [0,255]. At full coverage
+            // a sweep below 1/512 cannot change any channel after rounding.
+            int pixel = coverage == 1 && (shine < 1.0 / 512 || entry.Base == entry.Bright) ? entry.Base :
+                Pack(Mix((uint)entry.Base >> 24, (uint)entry.Bright >> 24, shine) * coverage,
                 Mix((entry.Base >> 16) & 255, (entry.Bright >> 16) & 255, shine) * coverage,
                 Mix((entry.Base >> 8) & 255, (entry.Bright >> 8) & 255, shine) * coverage,
                 Mix(entry.Base & 255, entry.Bright & 255, shine) * coverage);
@@ -569,12 +678,15 @@ namespace TaskbarSelect
             progress = FocusIndicatorPaint.NormalizeProgress(progress);
             revealStrength = FocusIndicatorPaint.NormalizeRevealStrength(revealStrength);
             phase = NormalizePhase(phase) * SweepSteps;
-            bool energy = visual.Lighting == FocusLightingMode.EnergyFlow;
+            var pass = new FocusLightPass(visual.Lighting, halfLengthDip, progress, revealStrength);
+            // These effects own the reveal and its taper. Never compound
+            // their peaks with the original independent drawing light.
+            if (visual.Lighting == FocusLightingMode.Settle || visual.Lighting == FocusLightingMode.Corners) revealStrength = 0;
             BitmapData data = image.LockBits(new Rectangle(Point.Empty, image.Size), ImageLockMode.WriteOnly, PixelFormat.Format32bppPArgb);
             try {
                 foreach (Band band in bands) {
                     int at = band.Entry;
-                    for (int x = band.Left; x < band.Right; x++) row[x] = Pixel(entries[at++], progress, phase, energy, revealStrength);
+                    for (int x = band.Left; x < band.Right; x++) row[x] = Pixel(ref entries[at++], progress, phase, ref pass, revealStrength);
                     Marshal.Copy(row, band.Left, IntPtr.Add(data.Scan0, band.Row * data.Stride + band.Left * 4), band.Right - band.Left);
                 }
             } finally { image.UnlockBits(data); }

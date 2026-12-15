@@ -21,6 +21,7 @@ namespace TaskbarSelect
         public bool AllowMovingFullscreenApps { get; set; }
         public bool StartMinimizedToTray { get; set; }
         public bool PersistentAdministratorSupport { get; set; }
+        public bool KeyboardShortcutsEnabled { get; set; }
         public int[] MonitorMoveShortcuts { get; set; }
         public Dictionary<string, int> AdditionalMonitorMoveShortcuts { get; set; }
         public Dictionary<string, string> MonitorAliases { get; set; }
@@ -57,6 +58,14 @@ namespace TaskbarSelect
             get { return accentPreset; }
             set { accentPreset = FocusAppearance.NormalizeAccent(value); }
         }
+        // Keep the last applied custom color available when switching back
+        // from a named swatch. Never persist unfinished editor input.
+        string lastCustomAccent;
+        public string LastCustomAccent
+        {
+            get { return lastCustomAccent; }
+            set { int rgb; lastCustomAccent = AccentColors.TryRgb(value, out rgb) ? AccentColors.Hex(rgb) : null; }
+        }
         int shelfActivationWidth = WindowShelfPolicy.DefaultActivationWidth;
         // Deserialization starts with this constructor. Keep the released
         // fallback for profiles written before activation height was stored.
@@ -85,6 +94,8 @@ namespace TaskbarSelect
             WindowShelfIdentities = new List<string>();
             MonitorAliases = new Dictionary<string, string>();
             ExcludedApps = new List<AppRule>();
+            // A profile written before the master switch used its stored bindings.
+            KeyboardShortcutsEnabled = true;
             UndoMoveShortcut = (int)GlobalShortcut.Default;
             MonitorMoveShortcuts = MonitorShortcutPolicy.Defaults();
             AdditionalMonitorMoveShortcuts = new Dictionary<string, int>();
@@ -98,6 +109,7 @@ namespace TaskbarSelect
         internal static Settings CreateFresh()
         {
             return new Settings {
+                KeyboardShortcutsEnabled = false,
                 WindowShelfActivationHeight = WindowShelfPolicy.DefaultActivationHeight,
                 FocusIndicatorStyle = (int)FocusIndicatorMode.InsetEdge,
                 FocusIndicatorFinish = (int)FocusFrameFinish.MutedEdge,
@@ -118,9 +130,12 @@ namespace TaskbarSelect
         }
         internal bool HasWindowMovement
         {
-            get { return MoveWindowsToClickedTaskbar || WindowShelfIdentities.Count > 0 || MonitorMoveShortcuts.Any(k => k != 0) ||
-                (AdditionalMonitorMoveShortcuts != null && AdditionalMonitorMoveShortcuts.Values.Any(k => k != 0)) ||
-                SearchAppsShortcut != 0 || TileWindowShortcut != 0 || (FocusWindowShortcuts != null && FocusWindowShortcuts.Any(k => k != 0)); }
+            get {
+                if (MoveWindowsToClickedTaskbar || WindowShelfIdentities.Count > 0) return true;
+                return KeyboardShortcutsEnabled && (MonitorMoveShortcuts.Any(k => k != 0) ||
+                    (AdditionalMonitorMoveShortcuts != null && AdditionalMonitorMoveShortcuts.Values.Any(k => k != 0)) ||
+                    SearchAppsShortcut != 0 || TileWindowShortcut != 0 || (FocusWindowShortcuts != null && FocusWindowShortcuts.Any(k => k != 0)));
+            }
         }
     }
 
@@ -164,15 +179,25 @@ namespace TaskbarSelect
         bool nativeThumbnailDependencyUnavailable;
         internal bool NativeThumbnailPeekActive { get { return nativeThumbnailPeek != null && nativeThumbnailPeek.ReaderActive; } }
         internal readonly PinnedWindowIndicator PinRails;
+        readonly Func<FocusedWindowSnapshot, bool> reservePinCorner;
+        readonly Func<IntPtr, bool> holdFocusForMove;
         internal readonly AdministratorSupport Administrator;
         internal readonly AdministratorPermissionSwitch AdministratorPermissions;
         readonly DisplayWakeObserver displayWakeObserver;
         readonly Action<Dictionary<string, long>, Dictionary<string, long>> wakeDiagnostics;
         internal string FocusIndicatorError;
         internal Controller() : this(true) { }
-        internal Controller(bool installDesktopHooks)
+        internal Controller(bool installDesktopHooks, GlobalShortcut.IRegistrar registrar = null)
         {
             DesktopRuntime = installDesktopHooks;
+            // Refresh can pump queued hotkey messages during a settings change.
+            Func<Keys, bool> canDispatch = shortcut => !disposed && !applyingShortcutSettings && Settings != null &&
+                Settings.KeyboardShortcutsEnabled && (ShortcutEditorInput == null || !ShortcutEditorInput(shortcut));
+            createShortcut = () => new GlobalShortcut(registrar, canDispatch);
+            UndoShortcut = createShortcut();
+            MonitorShortcuts = Enumerable.Range(0, 4).Select(i => createShortcut()).ToArray();
+            ActionShortcuts = Enumerable.Range(0, ActionShortcutPolicy.Count).Select(i => createShortcut()).ToArray();
+            NavigationShortcuts = Enumerable.Range(0, 5).Select(i => createShortcut()).ToArray();
             Mover = installDesktopHooks ? new TaskbarMover() : new TaskbarMover(new TaskbarTargets(), TaskbarInput.Replay, TaskbarMover.ForegroundWindow, false);
             Mover.MainThumbnailCardAt = point => nativeThumbnailPeek == null ? null : nativeThumbnailPeek.CardAt(point);
             Mover.MainThumbnailInputVersion = () => nativeThumbnailPeek == null ? -1 : nativeThumbnailPeek.InteractionVersion;
@@ -189,6 +214,8 @@ namespace TaskbarSelect
                 Administrator = new AdministratorSupport();
                 AdministratorPermissions = new AdministratorPermissionSwitch(new PermissionBackend(this));
                 PinRails = new PinnedWindowIndicator(IsTransientWindow, IsPinnedFocusOverlay);
+                reservePinCorner = PinRails.ReservesFocusCorner;
+                holdFocusForMove = Mover.HoldFocusForTaskbarMove;
                 WindowMoveWorker.Administrator = Administrator;
             }
             var focusedApi = new FocusedWindowApi();
@@ -228,6 +255,7 @@ namespace TaskbarSelect
             public bool Active { get { return Support.Active; } }
             public bool Enabling { get { return Support.Enabling; } }
             public bool Uncertain { get { return Support.HasUncertainOperation; } }
+            public bool ApprovalCancelled { get { return Support.ApprovalCancelled; } }
             public bool SavedApproval { get { return Support.SavedApprovalAvailable; } }
             public bool Remembered { get { return controller.Settings != null && controller.Settings.PersistentAdministratorSupport; } }
             public string Error { get { return Support.LastError; } }
@@ -259,18 +287,20 @@ namespace TaskbarSelect
             if (next == null || current == null) throw new ArgumentNullException();
             next.PersistentAdministratorSupport = current.PersistentAdministratorSupport;
         }
-        internal readonly GlobalShortcut UndoShortcut = new GlobalShortcut();
+        readonly Func<GlobalShortcut> createShortcut;
+        internal Func<Keys, bool> ShortcutEditorInput;
+        internal readonly GlobalShortcut UndoShortcut;
         internal string ShortcutError;
-        internal readonly GlobalShortcut[] MonitorShortcuts = Enumerable.Range(0, 4).Select(i => new GlobalShortcut()).ToArray();
+        internal readonly GlobalShortcut[] MonitorShortcuts;
         internal readonly string[] MonitorShortcutErrors = new string[4];
         readonly Dictionary<int, GlobalShortcut> additionalMonitorBindings = new Dictionary<int, GlobalShortcut>();
         readonly Dictionary<int, string> additionalMonitorErrors = new Dictionary<int, string>();
         readonly HashSet<int> connectedMonitorBindings = new HashSet<int>();
         bool monitorShortcutsInitialized, applyingShortcutSettings;
         internal event Action<int> MonitorShortcutPressed;
-        internal readonly GlobalShortcut[] ActionShortcuts = Enumerable.Range(0, ActionShortcutPolicy.Count).Select(i => new GlobalShortcut()).ToArray();
+        internal readonly GlobalShortcut[] ActionShortcuts;
         internal readonly string[] ActionShortcutErrors = new string[ActionShortcutPolicy.Count];
-        internal readonly GlobalShortcut[] NavigationShortcuts = Enumerable.Range(0, 5).Select(i => new GlobalShortcut()).ToArray();
+        internal readonly GlobalShortcut[] NavigationShortcuts;
         internal readonly string[] NavigationShortcutErrors = new string[5];
         internal readonly DirectionalFocus FocusNavigation;
         internal readonly FocusedWindowActions FocusedActions;
@@ -315,8 +345,8 @@ namespace TaskbarSelect
         SnapWorkAreas CreateSnapAreas()
         {
             var created = new SnapWorkAreas();
-            if (DesktopRuntime) created.EnableKeyboardIntent(delegate {
-                return EffectiveEnabled && !layoutExitQuiesced && !MovementPaused && !Mover.MovementBusy;
+            if (DesktopRuntime && Settings.KeyboardShortcutsEnabled) created.EnableKeyboardIntent(delegate {
+                return Settings.KeyboardShortcutsEnabled && EffectiveEnabled && !layoutExitQuiesced && !MovementPaused && !Mover.MovementBusy;
             });
             return created;
         }
@@ -453,7 +483,7 @@ namespace TaskbarSelect
         }
         void EnsureShelf()
         {
-            if (shelf == null && (Settings.WindowShelfIdentities.Count > 0 || Settings.SearchAppsShortcut != 0))
+            if (shelf == null && (Settings.WindowShelfIdentities.Count > 0 || (Settings.KeyboardShortcutsEnabled && Settings.SearchAppsShortcut != 0)))
                 shelf = new WindowShelfManager(ShelfTargets, delegate { return Settings.ExcludedApps; }, MoveFromShelf,
                     Mover.ShelfMinimizes, delegate { return Settings; }, Mover.CancelPending, SearchTargets, MoveFromSearch, ShelfFocusFrameReady);
         }
@@ -485,20 +515,29 @@ namespace TaskbarSelect
             History.Push(previous, null, label);
             Revision++;
         }
+        internal bool ShortcutRegistrationFailed
+        {
+            get { return ShortcutError != null || ActionShortcutErrors.Any(error => error != null) ||
+                NavigationShortcutErrors.Any(error => error != null) || MonitorShortcutErrors.Any(error => error != null) ||
+                additionalMonitorErrors.Count != 0; }
+        }
+        string InitializeBinding(GlobalShortcut binding, int choice)
+        {
+            try { binding.Apply(Settings.KeyboardShortcutsEnabled ? (Keys)choice : Keys.None, delegate { }); return null; }
+            catch (InvalidOperationException error) { return error.Message; }
+        }
         internal void InitializeShortcut()
         {
-            try { UndoShortcut.Apply((Keys)Settings.UndoMoveShortcut, delegate { }); ShortcutError = null; }
-            catch (InvalidOperationException error) { ShortcutError = error.Message; }
+            if (disposed) return;
+            if (!Settings.KeyboardShortcutsEnabled) {
+                CancelSnapInput();
+                if (OwnedSnapPrototypeEnabled) SetOwnedSnapPrototype(false);
+            }
+            ShortcutError = InitializeBinding(UndoShortcut, Settings.UndoMoveShortcut);
             int[] actions = ActionShortcutPolicy.Choices(Settings);
-            for (int i = 0; i < actions.Length; i++) {
-                try { ActionShortcuts[i].Apply((Keys)actions[i], delegate { }); ActionShortcutErrors[i] = null; }
-                catch (InvalidOperationException error) { ActionShortcutErrors[i] = error.Message; }
-            }
+            for (int i = 0; i < actions.Length; i++) ActionShortcutErrors[i] = InitializeBinding(ActionShortcuts[i], actions[i]);
             int[] navigation = NavigationShortcutPolicy.Choices(Settings);
-            for (int i = 0; i < navigation.Length; i++) {
-                try { NavigationShortcuts[i].Apply((Keys)navigation[i], delegate { }); NavigationShortcutErrors[i] = null; }
-                catch (InvalidOperationException error) { NavigationShortcutErrors[i] = error.Message; }
-            }
+            for (int i = 0; i < navigation.Length; i++) NavigationShortcutErrors[i] = InitializeBinding(NavigationShortcuts[i], navigation[i]);
             if (!monitorShortcutsInitialized) {
                 for (int i = 0; i < MonitorShortcuts.Length; i++) ObserveMonitorShortcut(MonitorShortcuts[i], i + 1);
                 monitorShortcutsInitialized = true;
@@ -547,7 +586,11 @@ namespace TaskbarSelect
         internal void SyncMonitorShortcuts()
         {
             if (!monitorShortcutsInitialized || applyingShortcutSettings || disposed) return;
-            var connected = new HashSet<int>(MonitorShortcutPolicy.ConnectedDisplays(Displays).Select(MonitorShortcutPolicy.DisplayNumber));
+            // While off, release connected bindings and leave every stored display
+            // choice intact. Rediscovery must not re-register a disabled chord.
+            var connected = Settings.KeyboardShortcutsEnabled ?
+                new HashSet<int>(MonitorShortcutPolicy.ConnectedDisplays(Displays).Select(MonitorShortcutPolicy.DisplayNumber)) :
+                new HashSet<int>();
             foreach (int number in connectedMonitorBindings.Except(connected).ToArray()) {
                 var binding = MonitorBinding(number);
                 if (number <= MonitorShortcuts.Length) binding.Apply(Keys.None, delegate { });
@@ -558,12 +601,11 @@ namespace TaskbarSelect
             foreach (int number in connected.Except(connectedMonitorBindings).OrderBy(value => value)) {
                 var binding = MonitorBinding(number);
                 if (binding == null) {
-                    binding = new GlobalShortcut();
+                    binding = createShortcut();
                     ObserveMonitorShortcut(binding, number);
                     additionalMonitorBindings.Add(number, binding);
                 }
-                try { binding.Apply((Keys)MonitorShortcutPolicy.Choice(Settings, number), delegate { }); }
-                catch (InvalidOperationException error) { SetMonitorError(number, error.Message); }
+                SetMonitorError(number, InitializeBinding(binding, MonitorShortcutPolicy.Choice(Settings, number)));
                 connectedMonitorBindings.Add(number);
             }
         }
@@ -590,14 +632,33 @@ namespace TaskbarSelect
             CancelTilingPicker();
             Mover.CancelPending();
             Settings previous = Settings;
-            MonitorShortcutPolicy.Validate(settings);
-            SyncMonitorShortcuts();
-            Action persist = delegate {
+            ApplyShortcutSettings(settings, delegate {
                 Program.Save(settings);
                 Settings = settings;
                 try { Refresh(); }
                 catch { Settings = previous; Program.Save(previous); Refresh(); throw; }
-            };
+            }, retryShortcut, retryMonitor, retryAction, retryNavigation);
+        }
+        internal void ApplyShortcutSettings(Settings settings, Action persist, bool retryShortcut = false, int retryMonitor = -1, int retryAction = -1, int retryNavigation = -1)
+        {
+            Settings previous = Settings;
+            MonitorShortcutPolicy.Validate(settings, previous);
+            if (!settings.KeyboardShortcutsEnabled || !previous.KeyboardShortcutsEnabled) {
+                // Commit before changing ownership. Refresh can rediscover displays,
+                // so defer their registration until the save is confirmed too.
+                applyingShortcutSettings = true;
+                try { persist(); }
+                finally {
+                    applyingShortcutSettings = false;
+                    // A failed refresh may still have discovered a disconnect.
+                    if (Settings == previous) SyncMonitorShortcuts();
+                }
+                // Match launch behavior on re-enable. Report conflicts per action
+                // and keep every saved choice, including individually disabled keys.
+                if (settings.KeyboardShortcutsEnabled != previous.KeyboardShortcutsEnabled) InitializeShortcut();
+                return;
+            }
+            SyncMonitorShortcuts();
             int[] numbers = connectedMonitorBindings.OrderBy(number => number).ToArray();
             GlobalShortcut[] monitorBindings = numbers.Select(MonitorBinding).ToArray();
             int[] choices = MonitorShortcutPolicy.RegistrationChoices(numbers.Select(number => MonitorShortcutPolicy.Choice(settings, number)).ToArray(),
@@ -689,7 +750,7 @@ namespace TaskbarSelect
         internal void RefreshFocusIndicator()
         {
             if (FocusFrame == null || disposed || Settings == null) return;
-            FocusIndicatorVisual pinFocus = null;
+            bool focusReady = false;
             try {
                 if (AdministratorPermissions != null) AdministratorPermissions.Poll();
                 bool paused = !EffectiveEnabled || MovementPaused || previewActivation;
@@ -716,24 +777,27 @@ namespace TaskbarSelect
                 }
                 FocusFrame.Update((int)FocusAppearance.FrameStyle(Settings.FocusIndicatorStyle), Settings.AccentPreset, paused || administratorTarget,
                     Settings.FocusIndicatorGlow, Settings.FocusIndicatorLighting, Settings.FocusIndicatorFinish,
-                    PinRails == null ? null : new Func<FocusedWindowSnapshot, bool>(PinRails.ReservesFocusCorner),
-                    Mover.HoldFocusForTaskbarMove, handoff);
+                    reservePinCorner, holdFocusForMove, handoff);
                 if (nativeThumbnailPeek != null) {
                     try { nativeThumbnailPeek.CompleteHandoff(FocusFrame.Handle); }
                     catch (Exception) { StopNativeThumbnailPeek(); nativeThumbnailError = "Native thumbnail preview unavailable"; }
                 }
-                pinFocus = FocusFrame.CurrentVisual;
+                focusReady = true;
                 // The authenticated helper owns both HIGH focus and pin cues.
                 FocusIndicatorError = FocusFrame.Error;
                 if (FocusIndicatorError == null) FocusIndicatorError = nativeThumbnailError;
             } catch (Exception) {
                 HideFocusIndicator();
-                pinFocus = null;
+                focusReady = false;
                 FocusIndicatorError = "Focus indicator unavailable; window controls remain active";
             }
             try {
-                if (PinRails != null) PinRails.Update(WindowStateActions.IndicatedPins.Where(pin => pin != null && !pin.HelperOwned).ToArray(),
-                    !EffectiveEnabled || previewActivation, pinFocus, Settings.AccentPreset);
+                if (PinRails != null) {
+                    var pins = WindowStateActions.IndicatedPins;
+                    if (pins.Length != 0) pins = pins.Where(pin => pin != null && !pin.HelperOwned).ToArray();
+                    PinRails.Update(pins, !EffectiveEnabled || previewActivation,
+                        focusReady && pins.Length != 0 ? FocusFrame.CurrentVisual : null, Settings.AccentPreset);
+                }
             } catch (Exception) { HidePinnedIndicators(); }
         }
 
@@ -812,7 +876,7 @@ namespace TaskbarSelect
                 return true;
             }
             Mover.Enabled = false; Mover.CancelPending();
-            TaskbarRecoveryError = layoutRestore.Error ?? "Window recovery is paused; retry Pause all or Restore and exit.";
+            TaskbarRecoveryError = "Window recovery is pending. Select Refresh in Displays to retry, or Restore and exit from the tray.";
             HideFocusIndicator();
             if (shelf != null) shelf.Refresh();
             return false;
@@ -875,6 +939,7 @@ namespace TaskbarSelect
             }
             var failedRestores = new List<string>();
             bool hideBlocked = false;
+            taskbarIssues.Clear();
             foreach (Bar bar in Bars)
             {
                 IntPtr window = new IntPtr(bar.Handle);
@@ -890,6 +955,7 @@ namespace TaskbarSelect
                 bool identityCurrent = shellWindow != IntPtr.Zero && shellStarted > 0 && process == shellProcess && thread != 0 &&
                     Native.GetShellWindow() == shellWindow && Native.IsWindow(window) &&
                     Native.GetWindowThreadProcessId(window, out observedProcess) == thread && observedProcess == process;
+                if (!identityCurrent || (!bar.Primary && !secondary)) taskbarIssues[bar] = TaskbarIssue.Unverified;
                 if (!bar.Primary && identityCurrent && secondary) {
                     var identity = new TaskbarHideRequests.Identity(window, process, shellStarted, thread);
                     var request = hideRequests.Request(identity, bar.Visible, shouldHide, delegate {
@@ -899,14 +965,20 @@ namespace TaskbarSelect
                             NativeProcessIdentity.Started(currentProcess) == identity.ProcessStarted &&
                             Native.IsSecondaryTaskbar(bar) && Native.Hide(bar);
                     });
-                    if (shouldHide && bar.Visible && request.CircuitOpen) hideBlocked = true;
+                    if (shouldHide && bar.Visible && request.CircuitOpen) {
+                        hideBlocked = true;
+                        taskbarIssues[bar] = TaskbarIssue.HidePaused;
+                    }
                 }
                 else if (shouldHide && bar.Visible) hideBlocked = true;
                 // Recovery never shares the hide circuit breaker or its budget.
-                if (!shouldHide && !Native.Restore(bar)) failedRestores.Add(bar.Device);
+                if (!shouldHide && !Native.Restore(bar)) {
+                    failedRestores.Add(bar.Device);
+                    if (!taskbarIssues.ContainsKey(bar)) taskbarIssues[bar] = TaskbarIssue.RestoreRefused;
+                }
             }
             TaskbarRecoveryError = failedRestores.Count != 0 ?
-                "Taskbar restore was refused on " + String.Join(", ", failedRestores) + ". Recovery remains available; retry Pause all or restore." :
+                "Windows refused to restore the taskbar on " + String.Join(", ", failedRestores) + ". Select Refresh in Displays to retry." :
                 hideBlocked ? "Windows has not confirmed the taskbar state. Further hide requests are paused." : null;
             Areas.Update(Bars, Displays, Settings, Enabled);
             if (!layoutExitQuiesced && snapAreas == null && Areas.SnapTargets.Count > 0) {
@@ -937,9 +1009,18 @@ namespace TaskbarSelect
             exitPreparing = true;
             if (exitLayout == null) exitLayout = new SnapLayoutExitPolicy(
                 delegate { Enabled = false; Mover.Enabled = false; Mover.CancelPending(); QuiesceLayoutForExit(); },
-                delegate { var result = Recovery.Run(Areas.RestoreAll, Native.RestoreAll); Recovery.Report(result); return result; },
+                delegate {
+                    var result = Recovery.Run(Areas.RestoreAll, Native.RestoreAll);
+                    exitProblem = result.ExitProblem(Areas.RestoreWaitingForDisplay);
+                    Recovery.Report(result);
+                    return result;
+                },
                 delegate(bool allowInverse) { return snapAreas == null || snapAreas.TryFinishExit(allowInverse); });
             exitPrepared = exitLayout.TryPrepare(explicitAttempt);
+            if (!exitPrepared) {
+                if (exitLayout.Error != null) exitProblem = exitLayout.Error;
+                TaskbarRecoveryError = ExitRecoveryMessage;
+            }
             return exitPrepared;
         }
         public void Dispose()
@@ -970,10 +1051,9 @@ namespace TaskbarSelect
                     foreach (var binding in NavigationShortcuts) binding.Dispose();
                 }
             }
-            finally {
-                try { if (!exitPrepared) Recovery.Report(Recovery.Run(Areas.RestoreAll, Native.RestoreAll)); }
-                finally { Mover.Dispose(); }
-            }
+            // Desktop instances have already restored their taskbars in TryPrepareExit.
+            // Offline controllers never own Explorer's taskbars.
+            finally { Mover.Dispose(); }
         }
     }
 
@@ -1067,25 +1147,27 @@ namespace TaskbarSelect
             menu.Items.Add("Choose monitors...", null, delegate { Open(); });
             var undoMove = menu.Items.Add("Undo last window action", null, delegate { if (!controller.LayoutRecoveryPending) controller.Mover.Undo(); UpdateStatus(); });
             var pauseMove = menu.Items.Add("Pause window movement", null, delegate { controller.ToggleMovementPause(); UpdateStatus(); });
-            menu.Opening += delegate {
-                undoMove.Enabled = !controller.LayoutRecoveryPending && controller.Mover.CanUndo;
-                ((ToolStripMenuItem)undoMove).ShortcutKeyDisplayString = controller.UndoShortcut.Current == Keys.None ? "" : GlobalShortcut.Format(controller.UndoShortcut.Current);
-                pauseMove.Enabled = controller.Settings.HasWindowMovement || controller.OwnedSnapPrototypeEnabled;
-                pauseMove.Text = controller.MovementPaused ? "Resume window movement" : "Pause window movement";
-            };
             menu.Items.Add(new ToolStripSeparator());
-            menu.Items.Add("Pause and restore taskbars", null, delegate {
+            var pauseTaskbars = menu.Items.Add("Pause and restore taskbars", null, delegate {
+                if (controller.ExitRecoveryPending) return;
                 controller.Enabled = false; controller.Refresh(true); UpdateStatus();
             });
-            menu.Items.Add("Resume", null, delegate {
+            var resumeTaskbars = menu.Items.Add("Resume", null, delegate {
+                if (controller.ExitRecoveryPending || controller.LayoutRecoveryPending) return;
                 controller.Enabled = true; controller.Refresh(true); UpdateStatus();
             });
             menu.Items.Add(new ToolStripSeparator());
-            menu.Items.Add("Restore and exit", null, delegate {
-                if (!AppProfile.IsTest && Startup.Enabled && MessageBox.Show("Start with Windows is still enabled, so Taskbar Select will run again at your next sign-in. Restore and exit now?",
-                    "Taskbar Select", MessageBoxButtons.YesNo, MessageBoxIcon.Information) != DialogResult.Yes) return;
-                ExitThread();
-            });
+            var restoreAndExit = menu.Items.Add("Restore and exit", null, delegate { RequestExit(); });
+            menu.Opening += delegate {
+                bool pending = controller.ExitRecoveryPending;
+                undoMove.Enabled = !pending && !controller.LayoutRecoveryPending && controller.Mover.CanUndo;
+                ((ToolStripMenuItem)undoMove).ShortcutKeyDisplayString = controller.UndoShortcut.Current == Keys.None ? "" : GlobalShortcut.Format(controller.UndoShortcut.Current);
+                pauseMove.Enabled = controller.EffectiveEnabled && (controller.Settings.HasWindowMovement || controller.OwnedSnapPrototypeEnabled);
+                pauseMove.Text = controller.MovementPaused ? "Resume window movement" : "Pause window movement";
+                pauseTaskbars.Enabled = !pending;
+                resumeTaskbars.Enabled = !pending && !controller.LayoutRecoveryPending;
+                restoreAndExit.Text = pending ? "Retry exit" : "Restore and exit";
+            };
             trayIconColor = Branding.AccentIconColor(controller.Settings.AccentPreset);
             trayIcon = Branding.LoadAccentIcon(SystemInformation.SmallIconSize.Width, controller.Settings.AccentPreset);
             tray = new NotifyIcon { Icon = trayIcon, Text = AppProfile.Title, ContextMenuStrip = menu, Visible = true };
@@ -1138,7 +1220,8 @@ namespace TaskbarSelect
                 Icon previous = trayIcon; trayIcon = next; trayIconColor = nextIconColor;
                 if (previous != null) previous.Dispose();
             }
-            string text = AppProfile.Title + (controller.LayoutRecoveryPending ? " - recovery pending" : controller.Enabled ? " - active" : " - paused");
+            string text = AppProfile.Title + (controller.ExitRecoveryPending ? " - retry exit" :
+                controller.LayoutRecoveryPending ? " - recovery pending" : controller.Enabled ? " - active" : " - paused");
             if (tray.Text != text) tray.Text = text;
             if (form != null && !form.IsDisposed && form.Visible && form.WindowState != FormWindowState.Minimized)
                 form.UpdateStatus();
@@ -1148,12 +1231,23 @@ namespace TaskbarSelect
         void Open()
         {
             if (exiting) return;
-            if (form == null || form.IsDisposed) form = new SettingsForm(controller);
+            if (form == null || form.IsDisposed) {
+                form = new SettingsForm(controller);
+                form.RetryExitRequested += RequestExit;
+                if (!File.Exists(Program.ConfigPath)) form.ShowQuickSetup();
+            }
             form.Show();
             // A hidden launcher can suppress the first native ShowWindow call.
             Native.ShowWindowAsync(form.Handle, 8);
             form.Activate();
             form.UpdateStatus();
+        }
+        void RequestExit()
+        {
+            if (exiting) return;
+            if (!AppProfile.IsTest && Startup.Enabled && MessageBox.Show("Start with Windows is still enabled, so Taskbar Select will run again at your next sign-in. Restore and exit now?",
+                "Taskbar Select", MessageBoxButtons.YesNo, MessageBoxIcon.Information) != DialogResult.Yes) return;
+            ExitThread();
         }
         protected override void ExitThreadCore()
         {
@@ -1221,7 +1315,7 @@ namespace TaskbarSelect
             tray.ContextMenuStrip.Enabled = exitMenuEnabled;
             exiting = false;
             timer.Start(); if (focusTimer != null) focusTimer.Start();
-            controller.Mover.LastStatus = "Window recovery is not confirmed. Taskbar Select remains paused; wait and retry Restore and exit.";
+            controller.Mover.LastStatus = controller.ExitRecoveryMessage;
             UpdateStatus();
             MessageBox.Show(controller.Mover.LastStatus, "Taskbar Select recovery", MessageBoxButtons.OK, MessageBoxIcon.Warning);
         }
@@ -1353,6 +1447,14 @@ namespace TaskbarSelect
         [STAThread]
         static int Main(string[] args)
         {
+            // Each bounded move runs in a short-lived copy of this executable.
+            // Keep its entry point independent of the main UI and test dispatcher.
+            if (WindowMoveWorker.TryRun(args)) return 0;
+            return RunApplication(args);
+        }
+
+        static int RunApplication(string[] args)
+        {
             if (args.Length == 1 && args[0] == "--self-test-layout-retirement") return SnapLayoutRetirementTests.RunPureTest();
             if (args.Length == 1 && args[0] == "--self-test-snap-intent") return SnapIntentPureSuite.Run();
             if (args.Length == 1 && args[0] == "--self-test-layout-retirement-adversarial") return SnapLayoutRetirementAdversarialTests.RunPureTest();
@@ -1380,7 +1482,6 @@ namespace TaskbarSelect
             // Privileged modes belong only to the separately staged payload.
             if (args.Length > 0 && args[0] == "--administrator-helper") return 2;
             if (args.Length == 1 && args[0] == "--self-test-hook-lifetime") return Tests.RunHookLifetime();
-            if (WindowMoveWorker.TryRun(args)) return 0;
             try { AppProfile.Initialize(args); }
             catch (ArgumentException error) { Console.Error.WriteLine(error.Message); return 2; }
             if (args.Length == 1 && args[0] == "--self-test-updates") return Tests.RunUpdates();

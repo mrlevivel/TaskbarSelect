@@ -1,164 +1,289 @@
+// Print only owned controls from a checked local Beta 23 executable. Requires a
+// disposable Windows desktop with no shell bars. Do not run on an active desktop.
+// Compile together with the candidate AssemblyInfo.cs. See docs/images/README.md.
 using System;
 using System.Collections;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Drawing;
 using System.Drawing.Imaging;
 using System.IO;
 using System.Linq;
+using System.Linq.Expressions;
 using System.Reflection;
 using System.Security.Cryptography;
+using System.Threading;
 using System.Windows.Forms;
 
-// Render the real SettingsForm with an owned synthetic model. This helper never
-// shows a window, takes desktop pixels, sends input, registers hotkeys, reads
-// user preferences, or calls Controller.Dispose/Refresh or taskbar restoration.
-// Arguments: <qualified beta.18 TaskbarSelect.exe> <owned output directory>.
 internal static class RenderDocs
 {
-    const BindingFlags StaticHidden = BindingFlags.Static | BindingFlags.NonPublic;
-    const BindingFlags InstanceHidden = BindingFlags.Instance | BindingFlags.NonPublic;
-    const string RequiredVersion = "1.0.0-beta.18";
-    const string RequiredSha256 = "9a39e12c5bcd3d2eaf9b2ad84006a4d393e2a057f9b58b1f84aad6972f4cdfae";
-
-    [STAThread]
-    static int Main(string[] args)
+    const BindingFlags Static = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static;
+    const BindingFlags Instance = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance;
+    static Assembly app;
+    static string output;
+    static Type Model(string name) { return app.GetType("TaskbarSelect." + name, true); }
+    static object New(string type, params object[] args)
+    { return Activator.CreateInstance(Model(type), Instance, null, args, null); }
+    static object Field(object entity, string name)
+    { return entity.GetType().GetField(name, Instance).GetValue(entity); }
+    static void Put(object entity, string name, object value)
+    { entity.GetType().GetField(name, Instance).SetValue(entity, value); }
+    static object Get(object entity, string name)
+    { return entity.GetType().GetProperty(name, Instance).GetValue(entity, null); }
+    static void Set(object entity, string name, object value)
+    { entity.GetType().GetProperty(name, Instance).SetValue(entity, value, null); }
+    static void Require(bool ok, string message)
+    { if (!ok) throw new InvalidOperationException(message); }
+    static void Pump(int delay)
     {
-        if (args.Length != 2) throw new ArgumentException("Expected candidate assembly and owned output directory.");
-        string assemblyPath = Path.GetFullPath(args[0]);
-        string output = Path.GetFullPath(args[1]);
-        string sourceHash;
-        using (var hash = SHA256.Create())
-        using (var input = File.OpenRead(assemblyPath))
-            sourceHash = BitConverter.ToString(hash.ComputeHash(input)).Replace("-", "").ToLowerInvariant();
-        if (sourceHash != RequiredSha256)
-            throw new InvalidOperationException("Documentation images require the qualified beta.18 portable executable.");
-        Directory.CreateDirectory(output);
-        Application.EnableVisualStyles();
-        Application.SetCompatibleTextRenderingDefault(false);
-        Assembly source = Assembly.LoadFrom(assemblyPath);
-        string sourceVersion = source.GetCustomAttributes(typeof(AssemblyInformationalVersionAttribute), false)
-            .Cast<AssemblyInformationalVersionAttribute>().Single().InformationalVersion;
-        if (sourceVersion != RequiredVersion)
-            throw new InvalidOperationException("Documentation image names require beta.18.");
-        if (Application.ProductVersion != sourceVersion)
-            throw new InvalidOperationException("Compile the renderer with the candidate AssemblyInfo.cs so the About version is accurate.");
-
-        // The isolated metadata fences production paths and bypasses even the
-        // read-only Startup.ReadState call in form construction. The unused
-        // directory is never created or read. Render only native tab panels:
-        // crops omit the fixture header/footer without changing their labels.
-        // The accompanying image documentation identifies this as a fixture.
-        Type profile = source.GetType("TaskbarSelect.AppProfile", true);
-        Type selection = source.GetType("TaskbarSelect.ProfileSelection", true);
-        string unusedProfile = Path.Combine(output, "unused-render-profile");
-        if (Directory.Exists(unusedProfile))
-            throw new InvalidOperationException("The documentation fixture profile must remain unused.");
-        object isolated = selection.GetConstructors(InstanceHidden).Single().Invoke(
-            new object[] { unusedProfile, true });
-        profile.GetField("selection", StaticHidden).SetValue(null, isolated);
-        source.GetType("TaskbarSelect.Ui", true).GetMethod("ApplyAccent", StaticHidden)
-            .Invoke(null, new object[] { "Forest Green" });
-
-        Type tests = source.GetType("TaskbarSelect.AppPolishTests", true);
-        object controller = tests.GetMethod("Fixture", StaticHidden).Invoke(null, null);
-        try {
-            if ((bool)controller.GetType().GetField("DesktopRuntime", InstanceHidden).GetValue(controller))
-                throw new InvalidOperationException("Documentation rendering requires a runtime-disabled owned fixture.");
-            object settings = source.GetType("TaskbarSelect.Settings", true).GetMethod("CreateFresh", StaticHidden).Invoke(null, null);
-            controller.GetType().GetField("Settings", InstanceHidden).SetValue(controller, settings);
-            ((IDictionary)Get(settings, "MonitorAliases")).Clear();
-            ((IList)Get(settings, "ExcludedApps")).Clear();
-            IList displays = (IList)controller.GetType().GetField("Displays", InstanceHidden).GetValue(controller);
-            string[] genericNames = { "Upper display", "Center display", "Left display", "Right display" };
-            if (displays.Count != genericNames.Length) throw new InvalidOperationException("Expected four synthetic displays.");
-            for (int i = 0; i < displays.Count; i++) Set(displays[i], "Name", genericNames[i]);
-            ((IList)Get(settings, "HiddenIdentities")).Add(Get(displays[0], "Identity"));
-            ((IList)Get(settings, "WindowShelfIdentities")).Add(Get(displays[0], "Identity"));
-            string settingsBefore = (string)tests.GetMethod("Serialize", StaticHidden).Invoke(null, new[] { settings });
-
-            using (var form = (Form)source.GetType("TaskbarSelect.SettingsForm", true)
-                .GetConstructors(InstanceHidden).Single().Invoke(new[] { controller })) {
-                if (form.Visible) throw new InvalidOperationException("The documentation fixture must stay hidden.");
-                form.AutoScaleMode = AutoScaleMode.None;
-                form.Size = new Size(920, 1100);
-                Realize(form); Layout(form);
-                TabControl tabs = Descendants(form).OfType<TabControl>().Single();
-                Control map = Descendants(form).Single(control => control.GetType().Name == "DisplayMap");
-                map.GetType().GetField("Selected", InstanceHidden).SetValue(map, displays[0]);
-                map.GetType().GetMethod("RefreshAppearance", InstanceHidden).Invoke(map, null);
-                form.GetType().GetMethod("ReadSelected", InstanceHidden).Invoke(form, null);
-                foreach (string name in new[] { "Displays", "Appearance", "Settings" }) {
-                    TabPage page = tabs.TabPages.Cast<TabPage>().Single(value => value.Text == name);
-                    tabs.SelectedTab = page; page.AutoScrollPosition = Point.Empty;
-                    Realize(form); Layout(form);
-                    RenderPanel(tabs, page, Path.Combine(output, name.ToLowerInvariant() + "-beta18.png"));
-                    if (name == "Appearance") {
-                        Control colors = Descendants(page).Single(control => control.GetType().Name == "AppearanceChoiceGrid" && control.AccessibleName == "Accent color");
-                        using (var palette = new Bitmap(colors.Width, colors.Height)) {
-                            colors.DrawToBitmap(palette, new Rectangle(Point.Empty, colors.Size));
-                            palette.Save(Path.Combine(output, "accent-colors-beta18.png"), ImageFormat.Png);
-                            Console.WriteLine("accent-colors-beta18.png: owned accent control, " + palette.Width + "x" + palette.Height);
-                        }
-                    }
-                }
-                if (form.Visible) throw new InvalidOperationException("Owned documentation form was unexpectedly shown.");
-                if (Directory.Exists(unusedProfile))
-                    throw new InvalidOperationException("Documentation rendering unexpectedly created its unused profile.");
-                string settingsAfter = (string)tests.GetMethod("Serialize", StaticHidden).Invoke(null, new[] { settings });
-                bool settingsUnchanged = (bool)source.GetType("TaskbarSelect.FocusAppearanceSettingsTests", true)
-                    .GetMethod("SameJson", StaticHidden).Invoke(null, new object[] { settingsBefore, settingsAfter });
-                if (!settingsUnchanged)
-                    throw new InvalidOperationException("Documentation rendering unexpectedly changed synthetic settings.");
-            }
-        } finally {
-            // Release only hook-free fixture components. Controller.Dispose
-            // would invoke global taskbar restoration and is deliberately avoided.
-            tests.GetMethod("Release", StaticHidden).Invoke(null, new[] { controller });
-        }
-        Console.WriteLine("Source: " + sourceVersion + "; SHA-256 " + sourceHash);
-        Console.WriteLine("Rendered four owned control previews; hidden fixture, desktop runtime disabled, synthetic settings unchanged, unused isolated profile absent.");
-        return 0;
+        var watch = Stopwatch.StartNew();
+        do { Application.DoEvents(); Thread.Sleep(5); } while (watch.ElapsedMilliseconds < delay);
     }
 
-    static void RenderPanel(TabControl tabs, TabPage page, string filename)
+    [STAThread]
+    public static int Main(string[] args)
     {
-        using (var full = new Bitmap(tabs.Width, tabs.Height)) {
-            tabs.DrawToBitmap(full, new Rectangle(Point.Empty, tabs.Size));
-            // Native combo printing can be omitted by a parent WM_PRINT walk.
-            // Print each owned combo directly, never copying any screen pixels.
-            using (Graphics graphics = Graphics.FromImage(full))
-                foreach (ComboBox choice in Descendants(page).OfType<ComboBox>()) {
-                    Point location = BoundsIn(choice, tabs).Location;
-                    using (var printed = new Bitmap(choice.Width, choice.Height)) {
-                        using (Graphics field = Graphics.FromImage(printed))
-                            choice.GetType().GetMethod("PaintClosed", InstanceHidden).Invoke(choice, new object[] { field });
-                        graphics.DrawImageUnscaled(printed, location);
+        try {
+            Require(args.Length == 3, "Expected the candidate, its SHA-256 and an empty output directory.");
+            string source = Path.GetFullPath(args[0]);
+            using (var hash = SHA256.Create())
+            using (var file = File.OpenRead(source))
+                Require(BitConverter.ToString(hash.ComputeHash(file)).Replace("-", "").Equals(args[1], StringComparison.OrdinalIgnoreCase),
+                    "Source executable checksum mismatch.");
+            output = Path.GetFullPath(args[2]);
+            Directory.CreateDirectory(output);
+            Require(!Directory.EnumerateFileSystemEntries(output).Any(), "Use an empty output directory.");
+            app = Assembly.LoadFrom(source);
+            var version = app.GetCustomAttributes(typeof(AssemblyInformationalVersionAttribute), false)
+                .Cast<AssemblyInformationalVersionAttribute>().Single().InformationalVersion;
+            Require(version == "1.0.0-beta.23" && Application.ProductVersion == version, "Use matching Beta 23 assemblies.");
+            Application.EnableVisualStyles();
+            Application.SetCompatibleTextRenderingDefault(false);
+            var profile = Path.Combine(output, "unused-profile");
+            Model("AppProfile").GetMethod("Initialize", Static).Invoke(null, new object[] { new[] { "--test-profile", profile } });
+            NoShell();
+            var keys = Activator.CreateInstance(Model("KeyboardShortcutsTests+Registrar"), true);
+            var state = New("Controller", false, keys);
+            try {
+                Require(!(bool)Field(state, "DesktopRuntime"), "Expected a hook-free controller.");
+                DisplayFixture(state);
+                var labels = (IDictionary)Get(Field(state, "Settings"), "MonitorAliases");
+                labels.Remove("sample-1");
+                Setup(state);
+                labels["sample-1"] = "Studio";
+                using (var form = (Form)New("SettingsForm", state)) Capture(form);
+                Shortcut(state);
+            } finally {
+                // Controller.Dispose would request global taskbar restoration.
+                Model("AppPolishTests").GetMethod("Release", Static).Invoke(null, new[] { state });
+            }
+            Require(Directory.GetFiles(output, "*.png").Length == 7, "Missing a documentation image.");
+            Require(!Directory.Exists(profile) && Application.OpenForms.Count == 0 &&
+                ((IDictionary)Field(keys, "Active")).Count == 0, "Unexpected profile write, open form or remaining binding.");
+            NoShell();
+            Console.WriteLine("Verified " + version + " / " + args[1] + ". No open forms, profile writes or simulated registrations.");
+            return 0;
+        } catch (Exception error) { Console.Error.WriteLine(error); return 1; }
+    }
+
+    static void NoShell()
+    {
+        Require(((IList)Model("Native").GetMethod("Bars", Static).Invoke(null, null)).Count == 0,
+            "This fixture requires its own desktop without the Windows taskbar.");
+    }
+
+    static void DisplayFixture(object state)
+    {
+        Put(state, "RefreshDisplayIdentity", false);
+        Put(state, "nextDiscovery", DateTime.MaxValue);
+        var settings = Model("Settings").GetMethod("CreateFresh", Static).Invoke(null, null);
+        Set(settings, "MoveWindowsToClickedTaskbar", true);
+        Set(settings, "ScaleWindowSizeToMonitor", true);
+        Set(settings, "KeyboardShortcutsEnabled", true);
+        Set(settings, "AccentPreset", "Forest Green");
+        Set(settings, "FocusIndicatorLighting", 6);
+        Set(settings, "StartMinimizedToTray", true);
+        Put(state, "Settings", settings);
+        Set(state, "Enabled", true);
+        Model("Ui").GetMethod("ApplyAccent", Static).Invoke(null, new[] { Get(settings, "AccentPreset") });
+        var full = Field(Field(state, "Areas"), "fullWorkAreas");
+        var geometry = new[] { new[] { 0, 0, 2560, 1440 }, new[] { 2560, 360, 1920, 1080 },
+            new[] { -1080, -240, 1080, 1920 }, new[] { 320, -1080, 1920, 1080 } };
+        string[] labels = { "Main", "Studio", "Portrait", "Reference" };
+        string[] models = { "Desk monitor", "24-inch monitor", "Vertical monitor", "Upper monitor" };
+        for (int i = 0; i < geometry.Length; i++) {
+            string id = "sample-" + i, device = @"\\.\DISPLAY" + (i + 1);
+            bool hidden = i == 1 || i == 3;
+            var display = New("Display");
+            Set(display, "Device", device); Set(display, "Identity", id);
+            Set(display, "Primary", i == 0); Set(display, "Name", models[i]);
+            ((IDictionary)Get(settings, "MonitorAliases"))[id] = labels[i];
+            int j = 0;
+            foreach (string field in new[] { "X", "Y", "Width", "Height" }) Set(display, field, geometry[i][j++]);
+            Set(display, "WorkHeight", geometry[i][3] - (hidden ? 0 : 48));
+            ((IList)Field(state, "Displays")).Add(display);
+            var bar = New("Bar");
+            Set(bar, "Device", device); Set(bar, "Primary", i == 0);
+            Set(bar, "Visible", !hidden); Set(bar, "Managed", hidden);
+            ((IList)Field(state, "Bars")).Add(bar);
+            if (hidden) {
+                ((IList)Get(settings, "HiddenIdentities")).Add(id);
+                full.GetType().GetMethod("Add").Invoke(full, new[] { bar });
+            }
+            if (i == 1) ((IList)Get(settings, "WindowShelfIdentities")).Add(id);
+        }
+        state.GetType().GetMethod("InitializeShortcut", Instance).Invoke(state, null);
+    }
+
+    static void Setup(object state)
+    {
+        using (var host = new Form { ClientSize = new Size(820, 680), Font = new Font("Segoe UI", 10), ShowInTaskbar = false })
+        using (var wizard = (Control)New("SetupWizard", Field(state, "Settings"), Field(state, "Displays"),
+            Field(state, "Bars"), true, "Start with Windows", false, false)) {
+            host.Controls.Add(wizard);
+            host.Show();
+            wizard.GetType().GetMethod("Start", Instance).Invoke(wizard, null);
+            wizard.GetType().GetMethod("Go", Instance).Invoke(wizard, new object[] { 1 });
+            Pump(1300);
+            Shoot(wizard, "quick-setup", new Rectangle(66, 56, 688, 550));
+        }
+    }
+
+    static void Shortcut(object state)
+    {
+        var keys = Keys.Control | Keys.Shift | Keys.D2;
+        using (var dialog = (Form)New("ShortcutDialog", "Move to Display 2", keys, new Action<Keys>(delegate { }), keys)) {
+            var displays = (IList)Field(state, "Displays");
+            dialog.GetType().GetMethod("DescribeAction", Instance).Invoke(dialog, new object[] {
+                "Move to Display 2", "Move the active window to Studio.", null, new Func<Keys, string>(delegate { return null; }),
+                displays, displays[1] });
+            dialog.Show();
+            Pump(180);
+            dialog.GetType().GetMethod("Listen", Instance).Invoke(dialog, new object[] { true });
+            Pump(80);
+            dialog.GetType().GetMethod("AcceptKeys", Instance).Invoke(dialog, new object[] { Keys.J });
+            Pump(100);
+            Shoot(dialog, "edit-shortcut", dialog.ClientRectangle);
+        }
+    }
+
+    static void Capture(Form form)
+    {
+        var apps = Field(form, "appsPage");
+        var tabs = Descendants(form).OfType<TabControl>().Single();
+        var installed = Catalog("GhostApp", false);
+        Supply(apps, "ReadRunning", Catalog("RunningApp", true));
+        Supply(apps, "ReadInstalled", installed);
+        form.ShowInTaskbar = false;
+        form.Show();
+        Pump(360);
+        Require(form.DeviceDpi == 96 && tabs.Width == 874 && tabs.Height == 690, "Use 100% display scaling.");
+        foreach (TabPage page in tabs.TabPages) {
+            tabs.SelectedTab = page;
+            Pump(290);
+            switch (page.Text) {
+                case "Displays":
+                    Shoot(tabs, "displays", new Rectangle(0, 0, 874, 615));
+                    break;
+                case "Apps":
+                    Wait(apps);
+                    ((TextBox)Field(Field(apps, "Search"), "Input")).Text = "Paint";
+                    Wait(apps);
+                    var rules = (IList)Activator.CreateInstance(typeof(List<>).MakeGenericType(Model("AppRule")));
+                    var rule = New("AppRule");
+                    Set(rule, "Key", Field(installed[installed.Count - 1], "AppKey"));
+                    Set(rule, "Name", "Paint");
+                    rules.Add(rule);
+                    apps.GetType().GetMethod("SetRules", Instance).Invoke(apps, new object[] { rules });
+                    Pump(140);
+                    Shoot(tabs, "apps", new Rectangle(0, 0, 874, 307));
+                    break;
+                case "Shortcuts":
+                    Shoot(tabs, "shortcuts", new Rectangle(0, 0, 874, 625));
+                    break;
+                case "Appearance":
+                    var pane = Field(form, "appearancePage");
+                    var button = Field(Field(pane, "AccentChoices"), "CustomButton");
+                    button.GetType().GetMethod("OnClick", Instance).Invoke(button, new object[] { EventArgs.Empty });
+                    Pump(180);
+                    ((TextBox)Field(Get(pane, "Editor"), "Hex")).Text = "#49C5FF";
+                    Pump(360);
+                    Shoot(tabs, "appearance", new Rectangle(0, 0, 874, 576));
+                    break;
+                case "Settings":
+                    Shoot(tabs, "settings", new Rectangle(8, 225, 858, 274));
+                    break;
+            }
+        }
+        form.Hide();
+    }
+
+    static IList Catalog(string model, bool running)
+    {
+        var list = (IList)Activator.CreateInstance(typeof(List<>).MakeGenericType(Model(model)));
+        string[] names = { "File Explorer", "Notepad", "Calculator", "Task Manager", "Windows PowerShell", "Paint" };
+        string[] files = { "explorer.exe", "System32\\notepad.exe", "System32\\calc.exe", "System32\\taskmgr.exe",
+            "System32\\WindowsPowerShell\\v1.0\\powershell.exe", "System32\\mspaint.exe" };
+        for (int i = 0; i < names.Length - (running ? 1 : 0); i++) {
+            object appEntry = New(model);
+            string path = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), files[i]);
+            Put(appEntry, "Name", names[i]);
+            Put(appEntry, running ? "Key" : "AppKey", "exe:" + path.ToUpperInvariant());
+            Put(appEntry, running ? "Path" : "TargetPath", path);
+            if (!running) {
+                Put(appEntry, "Id", "shortcut:" + path);
+                Put(appEntry, "CatalogShortcut", true);
+            }
+            list.Add(appEntry);
+        }
+        return list;
+    }
+
+    static void Supply(object page, string field, IList list)
+    {
+        var type = page.GetType().GetField(field, Instance).FieldType;
+        var source = typeof(IEnumerable<>).MakeGenericType(list.GetType().GetGenericArguments()[0]);
+        var copy = Expression.New(list.GetType().GetConstructor(new[] { source }), Expression.Constant(list));
+        Put(page, field, Expression.Lambda(type, copy, Expression.Parameter(typeof(Func<bool>))).Compile());
+    }
+
+    static void Wait(object page)
+    {
+        var timer = Stopwatch.StartNew();
+        do {
+            Pump(90);
+            Require(timer.ElapsedMilliseconds < 15000, "App list timeout.");
+        } while ((bool)Get(page, "Reading"));
+    }
+
+    static void Shoot(Control view, string slug, Rectangle crop)
+    {
+        view.PerformLayout();
+        using (var bitmap = new Bitmap(view.ClientSize.Width, view.ClientSize.Height)) {
+            if (view is Form) {
+                var form = (Form)view;
+                using (var framed = new Bitmap(form.Width, form.Height)) {
+                    form.DrawToBitmap(framed, new Rectangle(Point.Empty, framed.Size));
+                    using (var g = Graphics.FromImage(bitmap)) {
+                        var origin = form.PointToScreen(Point.Empty);
+                        g.DrawImageUnscaled(framed, form.Left - origin.X, form.Top - origin.Y);
                     }
                 }
-            Rectangle region = new Rectangle(Point.Empty, tabs.Size);
-            if (page.Text == "Displays")
-                region.Height = Descendants(page).Where(control => control.GetType().Name == "SettingsCard")
-                    .Max(control => BoundsIn(control, tabs).Bottom) + 12;
-            if (page.Text == "Appearance") {
-                // End after the complete frame-style section instead of showing
-                // half of the next scrolling card. Keep native pixels unchanged.
-                Control styles = Descendants(page).Single(control => control.GetType().Name == "AppearanceChoiceGrid" && control.AccessibleName == "Frame style");
-                region.Height = BoundsIn(styles, tabs).Bottom + 18;
-            }
-            if (page.Text == "Settings") {
-                // The General card contains the honest test-only Startup label.
-                // Omit that complete card rather than relabeling a disabled test
-                // control as production. Retain the sensitivity and About cards.
-                var cards = Descendants(page).Where(control => control.GetType().Name == "SettingsCard" &&
-                    (control.AccessibleName == "Ghost Bar sensitivity" || control.AccessibleName == "About Taskbar Select")).ToArray();
-                if (cards.Length != 2) throw new InvalidOperationException("Expected sensitivity and About cards.");
-                region = cards.Select(control => BoundsIn(control, tabs)).Aggregate(Rectangle.Union);
-                region.Inflate(8, 8);
-            }
-            region = Rectangle.Intersect(region, new Rectangle(Point.Empty, full.Size));
-            using (Bitmap image = full.Clone(region, PixelFormat.Format32bppArgb))
-                image.Save(filename, ImageFormat.Png);
-            Console.WriteLine(Path.GetFileName(filename) + ": native tab-panel crop " + region);
+            } else view.DrawToBitmap(bitmap, view.ClientRectangle);
+            // The parent WM_PRINT walk sometimes omits native combo-box values.
+            using (var graphics = Graphics.FromImage(bitmap))
+                foreach (var combo in Descendants(view).OfType<ComboBox>().Where(c => c.Visible)) {
+                    var paint = combo.GetType().GetMethod("PaintClosed", Instance);
+                    if (paint == null || combo.Width < 1 || combo.Height < 1) continue;
+                    using (var printed = new Bitmap(combo.Width, combo.Height)) {
+                        using (var field = Graphics.FromImage(printed)) paint.Invoke(combo, new object[] { field });
+                        graphics.DrawImageUnscaled(printed, BoundsIn(combo, view).Location);
+                    }
+                }
+            Require(view.ClientRectangle.Contains(crop), "Preview is outside the control.");
+            using (var preview = bitmap.Clone(crop, PixelFormat.Format24bppRgb))
+                preview.Save(Path.Combine(output, slug + ".png"), ImageFormat.Png);
+            Console.WriteLine(slug + " " + crop.Width + " x " + crop.Height);
         }
     }
     static Rectangle BoundsIn(Control control, Control ancestor)
@@ -170,21 +295,10 @@ internal static class RenderDocs
         }
         return bounds;
     }
-    static object Get(object target, string property)
-    { return target.GetType().GetProperty(property).GetValue(target, null); }
-    static void Set(object target, string property, object value)
-    { target.GetType().GetProperty(property).SetValue(target, value, null); }
     static IEnumerable<Control> Descendants(Control root)
     {
         yield return root;
         foreach (Control child in root.Controls)
             foreach (Control value in Descendants(child)) yield return value;
     }
-    static void Realize(Control root)
-    {
-        if (root.Handle == IntPtr.Zero) throw new InvalidOperationException("Owned render handle was not created.");
-        foreach (Control child in root.Controls) Realize(child);
-    }
-    static void Layout(Control root)
-    { root.PerformLayout(); foreach (Control child in root.Controls) Layout(child); root.PerformLayout(); }
 }

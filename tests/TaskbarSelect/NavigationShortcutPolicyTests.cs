@@ -295,8 +295,7 @@ namespace TaskbarSelect
                         controller.Enabled = false; controller.MovementPaused = false;
                     }
                     controller.NavigationShortcutErrors[0] = conflict; form.UpdateStatus(); Layout(form);
-                    check(statuses.Any(label => label.Text == conflict) && statuses.All(label => label.Height >= TextRenderer.MeasureText(label.Text, label.Font,
-                        new Size(label.Width, Int32.MaxValue), TextFormatFlags.WordBreak | TextFormatFlags.NoPadding | TextFormatFlags.NoPrefix).Height),
+                    check(statuses.Any(label => label.Text == conflict) && statuses.All(ShortcutOverviewTests.StatusFits),
                         "Navigation registration errors and status text fit their actual rows at layout scale " + dpi);
                     // Undocking restores a control's remembered pre-dock size.
                     // Preserve the native viewport width before shortening only
@@ -306,7 +305,7 @@ namespace TaskbarSelect
                     tabs.Size = tabs.MaximumSize; Layout(form);
                     check(page.AutoScroll && page.VerticalScroll.Visible && content.Height > page.ClientSize.Height,
                         "A shorter native navigation viewport scrolls instead of clipping its five editors at layout scale " + dpi);
-                    foreach (Control control in editors.Cast<Control>().Concat(statuses)) {
+                    foreach (Control control in editors.Cast<Control>().Concat(statuses.Select(ShortcutOverviewTests.StatusTarget))) {
                         page.ScrollControlIntoView(control); Layout(page);
                         check(page.ClientRectangle.Contains(BoundsIn(control, page)),
                             "Every complete navigation editor and status row can be scrolled into view at layout scale " + dpi + ": " + control.AccessibleName +

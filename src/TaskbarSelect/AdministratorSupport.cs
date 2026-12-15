@@ -20,6 +20,7 @@ namespace TaskbarSelect
     internal sealed partial class AdministratorSupport : IDisposable
     {
         const string Mode = "--administrator-helper", Prefix = "TaskbarSelect.Admin.";
+        const int ApprovalCancelledExit = 111, WindowsCancelled = 1223; // E_UAC_CANCELLED and ERROR_CANCELLED
         const int MaximumPacket = 128, Request = 1, Authorize = 2, Focus = 3, PersistentSetup = 4,
             Ready = 10, FocusReply = 11, ResultReply = 12, SetupReady = 13, SetupReply = 14, SetupAuthorize = 15,
             ReleasePins = 16, ReleaseReady = 17, ReleaseAuthorize = 18, ReleaseReply = 19,
@@ -55,6 +56,8 @@ namespace TaskbarSelect
         string lastIncident = "";
         int lastIncidentGeneration = -1;
         string lastError = "";
+        enum ApprovalFailure { None, AwaitingExit, Cancelled }
+        ApprovalFailure approvalFailure;
         internal static bool IsHelperProcess { get; private set; }
         internal bool Active { get { lock (gate) return active; } }
         // Numeric, read-only recognition of our already authenticated helper's
@@ -76,7 +79,8 @@ namespace TaskbarSelect
         internal bool SavedApprovalAvailable { get { lock (gate) return savedApprovalAvailable; } }
         internal bool Enabling { get { lock (gate) return enabling; } }
         internal bool HasUncertainOperation { get { lock (gate) return uncertain; } }
-        internal string LastError { get { lock (gate) return lastError; } }
+        internal bool ApprovalCancelled { get { lock (gate) return approvalFailure == ApprovalFailure.Cancelled; } }
+        internal string LastError { get { lock (gate) return approvalFailure == ApprovalFailure.None ? lastError : ""; } }
         internal string LastIncident { get { lock (gate) return lastIncident; } }
         internal string Status { get { lock (gate) return uncertain ? "Recovery pending" : active ? "On" : enabling ? "Waiting for approval" : lastError.Length != 0 ? "Unavailable" : "Off"; } }
         internal AdministratorSupport()
@@ -505,6 +509,7 @@ namespace TaskbarSelect
             NamedPipeServerStream created; int token;
             lock (gate) {
                 if (disposed || active || enabling || pendingShutdowns != 0 || pendingOperations != 0 || operation != null) return;
+                approvalFailure = ApprovalFailure.None;
                 if (owner == null || uncertain || pinsMayRemain) { lastError = pinsMayRemain ? "Pinned administrator windows could not be confirmed restored. Close or unpin them, then try again." :
                     uncertain ? "Restart Taskbar Select after reviewing pending recovery." : "This Windows account could not be verified."; return; }
                 if (owner.Elevated) { lastError = "Taskbar Select is already running as administrator."; return; }
@@ -580,7 +585,7 @@ namespace TaskbarSelect
             while (!waiting.Complete) {
                 if (!Current(token) || (!awaitingApproval && watch.ElapsedMilliseconds >= 10000)) throw new IOException();
                 if (hasExited()) {
-                    if (awaitingApproval && exitCode() == 111) throw new Win32Exception(1223);
+                    if (awaitingApproval && exitCode() == ApprovalCancelledExit) throw new Win32Exception(WindowsCancelled);
                     throw new IOException();
                 }
                 Thread.Sleep(20);
@@ -600,7 +605,7 @@ namespace TaskbarSelect
             // or no-child refusal to zero. 100..108, 111 (cancel), and 112
             // (namespace refusal) are before any elevated child is created.
             // Unknown exits, including 90, retain recovery.
-            return verifiedNativeImage && (exitCode == 0 || (exitCode >= 100 && exitCode <= 108) || exitCode == 111 || exitCode == 112);
+            return verifiedNativeImage && (exitCode == 0 || (exitCode >= 100 && exitCode <= 108) || exitCode == ApprovalCancelledExit || exitCode == 112);
         }
         void Launch(NamedPipeServerStream server, string name, int token, LaunchSession session)
         {
@@ -701,17 +706,7 @@ namespace TaskbarSelect
                 }
                 Fail(token, "Administrator support could not verify its suspended approval host.");
             }
-            catch (Win32Exception error) { Fail(token, error.NativeErrorCode == 1223 ? "Administrator approval was cancelled." :
-                "Administrator support could not be started. [" + phase + " win32=" + error.NativeErrorCode.ToString(Numbers) + "]" + PayloadExitEvidence(payload)); }
-            catch (Exception error) {
-                bool cancelled = false;
-                try { cancelled = session.ApprovalHost != null && session.ApprovalHost.HasExited && session.ApprovalHost.ExitCode == 111; }
-                catch (Exception) { }
-                bool staging = (phase == "LauncherDirectory" || phase == "LauncherStage") && error is IOException;
-                Fail(token, cancelled ? "Administrator approval was cancelled." : staging ?
-                    "Administrator support could not stage its launcher. [" + phase + "] " + AdministratorLaunch.StageFailureDetail((IOException)error) :
-                    "Administrator support could not authenticate its helper. [" + phase + " hr=0x" + error.HResult.ToString("X8", Numbers) + "]" + PayloadExitEvidence(payload));
-            }
+            catch (Exception error) { FailLaunch(token, phase, session.ImageVerified, error, payload); }
             finally {
                 lock (session.Gate) session.StartComplete = true;
                 Close(payload);
@@ -719,6 +714,24 @@ namespace TaskbarSelect
                 lock (gate) { keep = generation == token && active && Object.ReferenceEquals(launchSession, session); if (!keep) Close(server); }
                 if (!keep) Retire(session, token);
             }
+        }
+        void FailLaunch(int token, string phase, bool verified, Exception error, ProcessLifetime payload)
+        {
+            var native = error as Win32Exception;
+            if (native != null) {
+                bool cancelled = phase == "WindowsApproval" && native.NativeErrorCode == WindowsCancelled;
+                FailCore(token, "Administrator support could not be started. [" + phase + " win32=" + native.NativeErrorCode.ToString(Numbers) + "]" +
+                    PayloadExitEvidence(payload), cancelled ? ApprovalFailure.Cancelled : ApprovalFailure.None);
+                return;
+            }
+            // The verified approval host can close its pipe before its exit code
+            // is observable. Classify that EOF at retirement, without polling.
+            bool approvalEof = phase == "WindowsApproval" && verified && error is EndOfStreamException;
+            bool staging = (phase == "LauncherDirectory" || phase == "LauncherStage") && error is IOException;
+            string message = staging ?
+                "Administrator support could not stage its launcher. [" + phase + "] " + AdministratorLaunch.StageFailureDetail((IOException)error) :
+                "Administrator support could not authenticate its helper. [" + phase + " hr=0x" + error.HResult.ToString("X8", Numbers) + "]" + PayloadExitEvidence(payload);
+            FailCore(token, message, approvalEof ? ApprovalFailure.AwaitingExit : ApprovalFailure.None);
         }
         internal static string PayloadExitEvidence(ProcessLifetime payload)
         {
@@ -852,10 +865,7 @@ namespace TaskbarSelect
                         session.RetirementComplete = true; session.RetirementDrained = drained; session.RetirementExit = nativeExit;
                         pendingShutdowns--;
                         if (drained && pendingShutdowns == 0 && !active) shutdownConfirmed = retirementConfirmed = true;
-                        if (generation == token && failureGeneration == token && nativeExit.HasValue) lastError += " bootstrapExit=" + nativeExit.Value.ToString(Numbers);
-                        if (!drained && generation == token) lastError += " bootstrapDrain=unconfirmed";
-                        if (lastIncidentGeneration == token && nativeExit.HasValue) lastIncident += " bootstrapExit=" + nativeExit.Value.ToString(Numbers);
-                        if (lastIncidentGeneration == token && !drained) lastIncident += " bootstrapDrain=unconfirmed";
+                        RecordBootstrapExit(token, drained, nativeExit);
                         RefreshReconnectQuiescence();
                     }
                     if (!drained && nativeExit == 90) QueueNativeStopDiagnostic(session, token);
@@ -897,7 +907,28 @@ namespace TaskbarSelect
         static readonly System.Collections.Generic.List<LaunchSession> unconfirmedSessions = new System.Collections.Generic.List<LaunchSession>();
         static void RetainUnconfirmedSession(LaunchSession session)
         { lock (unconfirmedSessions) unconfirmedSessions.Add(session); }
+        // Under gate. StopForExit can advance generation while waiting for this
+        // exact failure to drain. A new launch clears the result in BeginEnable.
+        void RecordBootstrapExit(int token, bool drained, int? nativeExit)
+        {
+            if (failureGeneration == token && approvalFailure != ApprovalFailure.None) {
+                bool cancelled = drained && (nativeExit == ApprovalCancelledExit || (!nativeExit.HasValue && approvalFailure == ApprovalFailure.Cancelled));
+                approvalFailure = cancelled ? ApprovalFailure.Cancelled : ApprovalFailure.None;
+                if (cancelled) {
+                    lastIncident = "Administrator approval was cancelled. [WindowsApproval]";
+                    lastIncidentGeneration = token;
+                    lastError = "";
+                }
+            }
+            if (generation == token && failureGeneration == token && nativeExit.HasValue && approvalFailure != ApprovalFailure.Cancelled)
+                lastError += " bootstrapExit=" + nativeExit.Value.ToString(Numbers);
+            if (!drained && generation == token) lastError += " bootstrapDrain=unconfirmed";
+            if (lastIncidentGeneration == token && nativeExit.HasValue) lastIncident += " bootstrapExit=" + nativeExit.Value.ToString(Numbers);
+            if (lastIncidentGeneration == token && !drained) lastIncident += " bootstrapDrain=unconfirmed";
+        }
         void Fail(int token, string message)
+        { FailCore(token, message, ApprovalFailure.None); }
+        void FailCore(int token, string message, ApprovalFailure approval)
         {
             lock (gate) {
                 if (generation != token) return;
@@ -906,6 +937,7 @@ namespace TaskbarSelect
                 // Their later catches must not erase the cause that closed it.
                 if (failureGeneration == token) return;
                 failureGeneration = token;
+                approvalFailure = approval;
                 ClearReconnectRearm();
                 int? exit = HelperExitCode();
                 active = enabling = false; lastError = message + (exit.HasValue ? " helperExit=" + exit.Value.ToString(Numbers) : "");
@@ -1066,9 +1098,9 @@ namespace TaskbarSelect
         }
         internal void UpdateFocus(int style, string accent, bool paused, bool glow, int lighting, int finish, bool pinsPaused)
         {
-            int index = Array.IndexOf(FocusAppearance.Presets, FocusAppearance.NormalizeAccent(accent));
+            int accentCode = FocusAppearance.AccentCode(accent);
             bool permissionPending = PermissionChangePending;
-            int[] next = { (int)FocusAppearance.NormalizeStyle(style), Math.Max(0, index), paused || permissionPending ? 1 : 0, glow ? 1 : 0,
+            int[] next = { (int)FocusAppearance.NormalizeStyle(style), accentCode, paused || permissionPending ? 1 : 0, glow ? 1 : 0,
                 FocusAppearance.NormalizeLighting(lighting), (int)FocusAppearance.NormalizeFinish(finish), pinsPaused || permissionPending ? 1 : 0 };
             lock (gate) if (!focus.SequenceEqual(next)) { focus = next; focusRevision++; focusSent = 0; }
             QueueFocus();
@@ -1374,8 +1406,9 @@ namespace TaskbarSelect
         { return snapshot != null && process != 0 && utcStarted > 0 && snapshot.Process == process && WindowStatePolicy.WorkerStarted(snapshot) == utcStarted; }
         internal static bool ValidFocus(long[] values)
         {
-            return values != null && values.Length == 7 && values[0] >= 0 && values[0] <= 2 && values[1] >= 0 && values[1] < FocusAppearance.Presets.Length &&
-                Boolean(values[2]) && Boolean(values[3]) && values[4] >= -1 && values[4] <= 3 && values[5] >= 0 && values[5] <= 1 && Boolean(values[6]);
+            return values != null && values.Length == 7 && values[0] >= 0 && values[0] <= 2 && FocusAppearance.ValidAccentCode(values[1]) &&
+                Boolean(values[2]) && Boolean(values[3]) && values[4] >= -1 && values[4] <= (int)FocusLightingMode.Corners &&
+                values[5] >= 0 && values[5] <= 1 && Boolean(values[6]);
         }
         internal static bool ValidToken(string value)
         { Guid parsed; return value != null && value.Length == 32 && value == value.ToLowerInvariant() && Guid.TryParseExact(value, "N", out parsed) && parsed != Guid.Empty; }

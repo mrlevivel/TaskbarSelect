@@ -31,7 +31,7 @@ namespace TaskbarSelect
 
     internal static class GhostAppSearch
     {
-        static string Normalize(string value)
+        internal static string Normalize(string value)
         {
             if (String.IsNullOrWhiteSpace(value)) return "";
             var result = new StringBuilder(); bool space = true;
@@ -42,7 +42,7 @@ namespace TaskbarSelect
             return result.ToString().Trim();
         }
 
-        static int Rank(string name, string query, string[] words)
+        internal static int Rank(string name, string query, string[] words)
         {
             if (query.Length == 0) return 0;
             if (name == query) return 0;
@@ -366,6 +366,29 @@ namespace TaskbarSelect
                 String.Equals(expected.ShortcutAppId, current.ShortcutAppId, StringComparison.Ordinal) &&
                 String.Equals(expected.AppKey, current.AppKey, StringComparison.Ordinal) &&
                 String.Equals(expected.PackageId, current.PackageId, StringComparison.Ordinal);
+        }
+
+        // Desktop shortcuts can carry a shell grouping ID (e.g. Chrome).
+        // AppCatalog.ForWindow uses the package identity or the process image,
+        // never an arbitrary shortcut grouping ID. Keep launch attribution intact.
+        internal static string ExclusionKey(GhostApp app)
+        {
+            if (app == null || String.IsNullOrWhiteSpace(app.AppKey)) return "";
+            if (ValidPackageId(app.PackageId)) return AppCatalog.IdentityKey(app.PackageId, "");
+            if (!app.CatalogShortcut || String.IsNullOrWhiteSpace(app.TargetPath)) return "";
+            if (ValidPackageId(app.ShortcutAppId)) return AppCatalog.IdentityKey(app.ShortcutAppId, "");
+            if ((!String.IsNullOrWhiteSpace(app.Arguments) &&
+                !ChromeLaunchAttribution(app.TargetPath, app.Arguments, app.ShortcutAppId)) ||
+                String.Equals(Path.GetFileName(app.TargetPath), "Update.exe", StringComparison.OrdinalIgnoreCase)) return "";
+            return AppCatalog.IdentityKey("", app.TargetPath);
+        }
+
+        internal static bool Excluded(List<AppRule> rules, GhostApp app)
+        {
+            if (rules == null || rules.Count == 0 || app == null) return false;
+            if (AppCatalog.Matches(rules, app.AppKey)) return true;
+            string key = ExclusionKey(app);
+            return !String.Equals(key, app.AppKey, StringComparison.OrdinalIgnoreCase) && AppCatalog.Matches(rules, key);
         }
 
         internal static bool CanMatchUnidentifiedExecutable(GhostApp app)

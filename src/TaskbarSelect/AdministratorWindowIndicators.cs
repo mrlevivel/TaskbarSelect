@@ -22,7 +22,7 @@ namespace TaskbarSelect
             if (choices == null || !AdministratorSupport.ValidFocus(Array.ConvertAll(choices, value => (long)value))) {
                 Hide(); return;
             }
-            string accent = FocusAppearance.Presets[choices[1]];
+            string accent = FocusAppearance.AccentFromCode(choices[1]);
             // Publish the corner first. Failed, hidden or settling corners
             // cannot suppress the focus frame's lighting at this target.
             pins.Update(confirmed.Observations, choices[6] != 0, null, accent);

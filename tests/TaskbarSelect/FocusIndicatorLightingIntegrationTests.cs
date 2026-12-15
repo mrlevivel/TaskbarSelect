@@ -11,9 +11,10 @@ namespace TaskbarSelect
     {
         sealed class OwnedTarget : Form
         {
+            internal bool Preview;
             protected override bool ShowWithoutActivation { get { return true; } }
             protected override CreateParams CreateParams
-            { get { var value = base.CreateParams; value.ExStyle |= 0x08000000; return value; } }
+            { get { var value = base.CreateParams; value.ExStyle |= Preview ? ShelfPeekSurface.PresentedExtendedStyle : 0x08000000; return value; } }
         }
         internal static void Run(Action<bool, string> check)
         {
@@ -25,7 +26,7 @@ namespace TaskbarSelect
                 target.Show(); var captured = FocusIndicatorNative.Read(target.Handle);
                 if (captured == null) throw new InvalidOperationException("Owned premium focus target unavailable.");
                 ConstructionLatency(target, check); RevealCadence(target, check); Publication(target, check); Failures(target, check); Reentrancy(target, check);
-                StaleUploadFailures(target, check);
+                StaleUploadFailures(target, check); NewEffects(target, check); PreviewHandoff(target, check);
                 check(FocusedWindowPolicy.SameWindow(captured.Identity, FocusedWindowNative.Read(target.Handle)) &&
                     FocusIndicatorNative.MatchesFrame(captured) && FocusedWindowNative.Foreground() == foreground && Cursor.Position == pointer,
                     "Premium cue fixtures preserve target identity/geometry, actual focus and pointer");
@@ -151,6 +152,69 @@ namespace TaskbarSelect
         {
             return !Native.IsWindow(window) && surface.Window == IntPtr.Zero && surface.Pixels == null && surface.Region == null &&
                 surface.LightingCache == null && !surface.HasStaging && !surface.Uploaded && !surface.EnergyRunning && !surface.AnimationRunning;
+        }
+        static void PreviewHandoff(OwnedTarget target, Action<bool, string> check)
+        {
+            using (var preview = new OwnedTarget { Preview = true, Opacity = 0, ShowInTaskbar = false,
+                FormBorderStyle = FormBorderStyle.None, StartPosition = FormStartPosition.Manual, Bounds = target.Bounds }) {
+                preview.Show();
+                var settings = new Settings { FocusIndicatorStyle = 2, AccentPreset = "Forest Green" };
+                foreach (var mode in new[] { FocusLightingMode.EnergyFlow, FocusLightingMode.Settle, FocusLightingMode.Corners })
+                foreach (int elapsed in new[] { 130, 495, 710, 1600 }) {
+                    long clock = 0;
+                    settings.FocusIndicatorLighting = (int)mode;
+                    var hovered = ShelfPeek.CreatePreviewFrame(FocusIndicatorNative.Read(preview.Handle), settings, true, true);
+                    var focused = Visual(target, (int)mode, settings.AccentPreset, FocusIndicatorMode.InsetEdge);
+                    using (var surface = new FocusIndicatorSurface(true, animationsAllowed: () => true, now: () => clock,
+                        current: frame => true, ownedPreview: preview.Handle)) {
+                        surface.Present(hovered);
+                        clock = elapsed; surface.AdvanceAnimation();
+                        var window = surface.Window;
+                        double progress = surface.RevealProgress, strength = surface.RevealStrength, phase = surface.EnergyPhase;
+                        surface.HoldPreviewPixels();
+                        clock += 80;
+                        check(surface.TryAdoptPreview(focused, null) && surface.Window == window && window != IntPtr.Zero &&
+                            surface.RevealProgress == progress && surface.RevealStrength == strength && surface.EnergyPhase == phase,
+                            "Frozen hover transfers the same surface and animation position to focus " + mode + "/" + elapsed);
+                    }
+                }
+            }
+        }
+        static void NewEffects(OwnedTarget target, Action<bool, string> check)
+        {
+            foreach (var mode in new[] { FocusLightingMode.Settle, FocusLightingMode.Corners }) {
+                long clock = 0; bool allowed = true;
+                using (var surface = new FocusIndicatorSurface(true, animationsAllowed: () => allowed, now: () => clock, current: frame => true)) {
+                    var initial = Visual(target, (int)mode);
+                    surface.Present(initial);
+                    IntPtr window = surface.Window;
+                    check(window != IntPtr.Zero && surface.AnimationRunning && surface.HasStaging && surface.EnergyPhase == 0,
+                        mode + " starts with one owned surface and one animation source");
+                    clock = 115; surface.AdvanceAnimation();
+                    double progress = surface.RevealProgress, strength = surface.RevealStrength;
+                    var recolored = Visual(target, (int)mode, "Sky");
+                    surface.Present(recolored);
+                    check(surface.Window == window && surface.RevealProgress == progress && surface.RevealStrength == strength &&
+                        surface.EnergyPhase == 0 && surface.AnimationRunning, mode + " recolors its current pixels without replaying the reveal");
+                    clock = 515; surface.AdvanceAnimation();
+                    check(surface.AnimationRunning && surface.EnergyPhase == 0, mode + " is still settling before its final pose");
+                    clock = 600; surface.AdvanceAnimation();
+                    check(surface.EnergyPhase == 0, mode + " has no traveling peak at the end of the standard reveal");
+                    clock = 1100; surface.AdvanceAnimation();
+                    check(surface.Window == window && surface.RevealProgress == 1 && surface.RevealStrength == 0 &&
+                        !surface.AnimationRunning && !surface.HasStaging && surface.EnergyPhase == 0,
+                        mode + " stops its one-shot timer and releases staging");
+                    double phase = surface.EnergyPhase;
+                    surface.Present(initial);
+                    check(surface.Window == window && surface.EnergyPhase == phase && surface.RevealProgress == 1,
+                        mode + " preserves the settled pose when the accent changes");
+                    allowed = false; clock += 330; surface.Present(initial);
+                    check(!surface.AnimationRunning && !surface.HasStaging && surface.EnergyPhase == 0 && surface.RevealProgress == 1,
+                        mode + " disarms the native timer and releases upload staging when motion stops");
+                    surface.Dispose();
+                    check(Clean(surface, window), mode + " releases its native resources on disposal");
+                }
+            }
         }
         static void ConstructionLatency(OwnedTarget target, Action<bool, string> check)
         {

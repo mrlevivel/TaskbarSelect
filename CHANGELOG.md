@@ -1,5 +1,14 @@
 # Changelog
 
+## 1.0.0-beta.23
+
+- Add a four-step Quick setup with a display map and a sample folder for practicing hover, focus and movement. Reopen it from Displays.
+- Show each secondary monitor's saved taskbar mode and current status. Offer a retry if Windows cannot confirm restoration on exit.
+- Search installed apps to exclude them without opening them. Refresh the list of running apps without losing saved exclusions.
+- Group keyboard shortcuts by action and support direct key entry. New profiles start with shortcuts disabled. Existing profiles retain their bindings.
+- Preview the focus and hover colors, enter a custom accent, and choose Settle or Corners lighting. Add a Ghost Bar sensitivity preview.
+- Share title lookups across a group of taskbar thumbnails and reduce repeated work during idle and focus updates.
+
 ## 1.0.0-beta.22
 
 - Hover over a window thumbnail on Ghost Bar or the Windows taskbar to preview the window on its own monitor. Right-click to focus it there. With the focus frame enabled, its preview color changes to the configured focus color as the window takes focus.

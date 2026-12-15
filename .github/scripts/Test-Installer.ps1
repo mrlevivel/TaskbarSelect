@@ -100,14 +100,14 @@ $checksumLines = Get-Content -LiteralPath (Join-Path $repoRoot 'dist\SHA256SUMS.
 Assert-InstallerChecksum -Lines $checksumLines -Filename ([IO.Path]::GetFileName($setup)) -Hash $setupHash
 Check $true 'Setup hash matches distribution checksums'
 $popupCacheHash = $null
-if ($version -ceq '1.0.0-beta.22') {
+if ($version -cin @('1.0.0-beta.22', '1.0.0-beta.23')) {
     $popupCacheHash = Hash (Join-Path $repoRoot 'artifacts\MultiAppPopupCache.dll')
     Assert-InstallerChecksum -Lines $checksumLines -Filename 'MultiAppPopupCache.dll' -Hash $popupCacheHash
     Check $true 'Native popup cache hash matches distribution checksums'
 }
 $previousVersion = $null; $previousHash = $null
 $baselineSpec = $null
-if ($version -cin @('1.0.0-beta.12', '1.0.0-beta.13', '1.0.0-beta.14', '1.0.0-beta.15', '1.0.0-beta.16', '1.0.0-beta.17', '1.0.0-beta.18', '1.0.0-beta.19', '1.0.0-beta.20', '1.0.0-beta.21', '1.0.0-beta.22')) {
+if ($version -cin @('1.0.0-beta.12', '1.0.0-beta.13', '1.0.0-beta.14', '1.0.0-beta.15', '1.0.0-beta.16', '1.0.0-beta.17', '1.0.0-beta.18', '1.0.0-beta.19', '1.0.0-beta.20', '1.0.0-beta.21', '1.0.0-beta.22', '1.0.0-beta.23')) {
     $baselineSpec = Get-InstallerLifecycleBaseline -Version $version
     if (-not $PreviousInstallerPath) { throw 'Production lifecycle validation requires its exact released predecessor.' }
 }

@@ -37,7 +37,7 @@ internal static partial class AdministratorCiLaunchProbe
         Require(InstallerProductionVersion(version)); return version;
     }
     static bool InstallerProductionVersion(string version)
-    { return version == "1.0.0-beta.12" || version == "1.0.0-beta.13" || version == "1.0.0-beta.14" || version == "1.0.0-beta.15" || version == "1.0.0-beta.16" || version == "1.0.0-beta.17" || version == "1.0.0-beta.18" || version == "1.0.0-beta.19" || version == "1.0.0-beta.20" || version == "1.0.0-beta.21" || version == "1.0.0-beta.22"; }
+    { return version == "1.0.0-beta.12" || version == "1.0.0-beta.13" || version == "1.0.0-beta.14" || version == "1.0.0-beta.15" || version == "1.0.0-beta.16" || version == "1.0.0-beta.17" || version == "1.0.0-beta.18" || version == "1.0.0-beta.19" || version == "1.0.0-beta.20" || version == "1.0.0-beta.21" || version == "1.0.0-beta.22" || version == "1.0.0-beta.23"; }
     static string InstallerPreviousVersion(string version)
     {
         Require(InstallerProductionVersion(version));
@@ -50,13 +50,14 @@ internal static partial class AdministratorCiLaunchProbe
             version == "1.0.0-beta.18" ? "1.0.0-beta.17" :
             version == "1.0.0-beta.19" ? "1.0.0-beta.18" :
             version == "1.0.0-beta.20" ? "1.0.0-beta.19" :
-            version == "1.0.0-beta.21" ? "1.0.0-beta.20" : "1.0.0-beta.21";
+            version == "1.0.0-beta.21" ? "1.0.0-beta.20" :
+            version == "1.0.0-beta.22" ? "1.0.0-beta.21" : "1.0.0-beta.22";
     }
     static string[] InstallerInputs(string version)
     {
         Require(InstallerProductionVersion(version));
         var inputs = InstallerCommonInputs.Concat(new[] { "dist/TaskbarSelect-" + version + "-Setup.exe" });
-        if (version == "1.0.0-beta.22") inputs = inputs.Concat(new[] { "artifacts/MultiAppPopupCache.dll" });
+        if (version == "1.0.0-beta.22" || version == "1.0.0-beta.23") inputs = inputs.Concat(new[] { "artifacts/MultiAppPopupCache.dll" });
         return inputs.ToArray();
     }
     static readonly List<string> installerStaged = new List<string>();
@@ -172,9 +173,9 @@ internal static partial class AdministratorCiLaunchProbe
     {
         int count = 0;
         Action<bool> check = delegate(bool value) { Require(value); count++; };
-        foreach (string version in new[] { "1.0.0-beta.12", "1.0.0-beta.13", "1.0.0-beta.14", "1.0.0-beta.15", "1.0.0-beta.16", "1.0.0-beta.17", "1.0.0-beta.18", "1.0.0-beta.19", "1.0.0-beta.20", "1.0.0-beta.21", "1.0.0-beta.22" }) {
+        foreach (string version in new[] { "1.0.0-beta.12", "1.0.0-beta.13", "1.0.0-beta.14", "1.0.0-beta.15", "1.0.0-beta.16", "1.0.0-beta.17", "1.0.0-beta.18", "1.0.0-beta.19", "1.0.0-beta.20", "1.0.0-beta.21", "1.0.0-beta.22", "1.0.0-beta.23" }) {
             string[] inputs = InstallerInputs(version);
-            bool hasPopupCache = version == "1.0.0-beta.22";
+            bool hasPopupCache = version == "1.0.0-beta.22" || version == "1.0.0-beta.23";
             check(inputs.Contains("artifacts/MultiAppPopupCache.dll") == hasPopupCache);
             check(inputs.Length == (hasPopupCache ? 23 : 22) && inputs.Distinct(StringComparer.OrdinalIgnoreCase).Count() == inputs.Length);
             foreach (string relative in inputs) check(InstallerRelativeInput(relative));
@@ -195,7 +196,8 @@ internal static partial class AdministratorCiLaunchProbe
         check(InstallerPreviousVersion("1.0.0-beta.20") == "1.0.0-beta.19");
         check(InstallerPreviousVersion("1.0.0-beta.21") == "1.0.0-beta.20");
         check(InstallerPreviousVersion("1.0.0-beta.22") == "1.0.0-beta.21");
-        foreach (string badVersion in new[] { "", "1.0.0-beta.11", "1.0.0-beta.23", "1.0.0-beta.013", "1.0.0-beta.015", "1.0.0-beta.016", "1.0.0-beta.017", "1.0.0-beta.018", "1.0.0-beta.019", "1.0.0-beta.020", "1.0.0-beta.021", "1.0.0-beta.022", "1.0.0-beta.13-test", "1.0.0-beta.14-test", "1.0.0-beta.15-test", "1.0.0-beta.16-test", "1.0.0-beta.17-test", "1.0.0-beta.18-test", "1.0.0-beta.19-test", "1.0.0-beta.20-test", "1.0.0-beta.21-test", "1.0.0-beta.22-test", "1.0.0-beta.15-persistent-test", "1.0.0-beta.12-persistent-test", "1.0.0-BETA.13", "1.0.0-BETA.15", "1.0.0-BETA.16", "1.0.0-BETA.17", "1.0.0-BETA.18", "1.0.0-BETA.19", "1.0.0-BETA.20", "1.0.0-BETA.21", "1.0.0-BETA.22" }) {
+        check(InstallerPreviousVersion("1.0.0-beta.23") == "1.0.0-beta.22");
+        foreach (string badVersion in new[] { "", "1.0.0-beta.11", "1.0.0-beta.24", "1.0.0-beta.013", "1.0.0-beta.015", "1.0.0-beta.016", "1.0.0-beta.017", "1.0.0-beta.018", "1.0.0-beta.019", "1.0.0-beta.020", "1.0.0-beta.021", "1.0.0-beta.022", "1.0.0-beta.023", "1.0.0-beta.13-test", "1.0.0-beta.14-test", "1.0.0-beta.15-test", "1.0.0-beta.16-test", "1.0.0-beta.17-test", "1.0.0-beta.18-test", "1.0.0-beta.19-test", "1.0.0-beta.20-test", "1.0.0-beta.21-test", "1.0.0-beta.22-test", "1.0.0-beta.23-test", "1.0.0-beta.15-persistent-test", "1.0.0-beta.12-persistent-test", "1.0.0-BETA.13", "1.0.0-BETA.15", "1.0.0-BETA.16", "1.0.0-BETA.17", "1.0.0-BETA.18", "1.0.0-BETA.19", "1.0.0-BETA.20", "1.0.0-BETA.21", "1.0.0-BETA.22", "1.0.0-BETA.23" }) {
             check(!InstallerProductionVersion(badVersion)); check(!PersistentMaintenanceAdapterProbe.ProductionVersion(badVersion));
             bool refused = false; try { InstallerInputs(badVersion); } catch (NativeFailure) { refused = true; } check(refused);
             refused = false; try { InstallerPreviousVersion(badVersion); } catch (NativeFailure) { refused = true; } check(refused);

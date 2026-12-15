@@ -73,7 +73,45 @@ namespace TaskbarSelect
             return true;
         }
         internal static void Run(Action<bool, string> check)
-        { Taper(check); PaletteAndSettling(check); CornersAndClipping(check); CachedAndInvalid(check); }
+        { Taper(check); PaletteAndSettling(check); CornersAndClipping(check); CachedAndInvalid(check); ReusedFrames(check); }
+
+        static void ReusedFrames(Action<bool, string> check)
+        {
+            foreach (int lighting in new[] { 0, 1 }) foreach (int finish in new[] { 0, 1 })
+                foreach (bool clipped in new[] { false, true }) {
+                    var target = Target(clipped ? 144 : 96, clipped ? 14 : 8);
+                    if (clipped) target.Monitors = new[] {
+                        new Rectangle(0, 0, 102, 200), new Rectangle(102, 58, 120, 150) };
+                    var visual = Visual(target, "Forest Green", finish, lighting);
+                    using (var buffer = FocusIndicatorPaint.Render(visual, 0))
+                    using (var layer = new FocusIndicatorSurface.LayeredUpload()) {
+                        if (clipped) {
+                            // An equal-sized frame can lose part of its top edge
+                            // when a monitor shifts. Prime the layer without a gap.
+                            var full = Visual(Target(144, 14), "Forest Green", finish, lighting);
+                            using (var before = FocusIndicatorPaint.Render(full))
+                                check(before.Size == buffer.Size && !full.SameShape(visual) && layer.Stage(before, full),
+                                    "A monitor gap invalidates the image even when its dimensions do not change");
+                        }
+                        // Decreasing progress and a reset would expose pixels left
+                        // behind in either the managed image or the native layer.
+                        foreach (double progress in new[] { .02, .25, .85, 1, .44, 0, 1 }) {
+                            double strength = progress == 1 ? .25 : 1;
+                            using (var fresh = FocusIndicatorPaint.Render(visual, progress, 0, strength)) {
+                                var actual = FocusIndicatorPaint.RenderReuse(visual, progress, strength, buffer);
+                                int[] expected = Pixels(fresh);
+                                check(Object.ReferenceEquals(buffer, actual) && Same(expected, Pixels(actual)),
+                                    "Repainting a focus frame keeps the exact fresh pixels in the original bitmap");
+                                bool match = layer.Stage(actual, visual) && layer.Allocations == 1;
+                                for (int y = 0; match && y < actual.Height; y++)
+                                    for (int x = 0; x < actual.Width; x++)
+                                        if (layer.Pixel(x, y) != expected[y * actual.Width + x]) { match = false; break; }
+                                check(match, "One native layer preserves the entire reveal, clipping and transparent interior");
+                            }
+                        }
+                    }
+                }
+        }
 
         static void Taper(Action<bool, string> check)
         {

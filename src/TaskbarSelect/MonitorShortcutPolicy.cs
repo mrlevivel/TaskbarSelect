@@ -95,14 +95,36 @@ namespace TaskbarSelect
             if (!GlobalShortcut.IsValid((Keys)choice) || (choice != 0 && !assigned.Add(choice))) return 0;
             return choice;
         }
-        internal static void Validate(Settings settings)
+        // Dialog feedback must include saved bindings for unplugged displays.
+        // Validate still runs at commit time, including on non-UI changes.
+        internal static string Assignment(Settings settings, Keys key)
+        {
+            int code = (int)key;
+            if (key == Keys.None) return null;
+            for (int i = 1; i <= LegacySlots; i++)
+                if (Choice(settings, i) == code) return "Display " + i;
+            if (settings.AdditionalMonitorMoveShortcuts != null)
+                foreach (var pair in settings.AdditionalMonitorMoveShortcuts)
+                    if (pair.Value == code) return "Display " + pair.Key;
+            if (settings.UndoMoveShortcut == code) return "Undo";
+            int action = Array.IndexOf(ActionShortcutPolicy.Choices(settings), code);
+            if (action >= 0) return ActionShortcutPolicy.Labels[action];
+            int focus = Array.IndexOf(NavigationShortcutPolicy.Choices(settings), code);
+            if (focus >= 0) return new[] { "Focus left", "Focus right", "Focus up", "Focus down", "Layout picker" }[focus];
+            return null;
+        }
+        internal static void Validate(Settings settings, Settings previous = null)
         {
             if (settings.MonitorMoveShortcuts == null || settings.MonitorMoveShortcuts.Length != LegacySlots) throw new InvalidOperationException("Four legacy monitor shortcut slots are required.");
             var additional = settings.AdditionalMonitorMoveShortcuts;
             if (additional != null && additional.Keys.Any(key => ParseNumber(key) <= LegacySlots))
                 throw new InvalidOperationException("Additional monitor shortcuts require a valid Windows display number above four.");
+            // Normalize deliberately retains an invalid legacy Undo. It remains
+            // inactive and gets a row error, but must not block the master switch.
+            int undo = settings.UndoMoveShortcut;
+            if (previous != null && previous.UndoMoveShortcut == undo && !GlobalShortcut.IsValid((Keys)undo)) undo = 0;
             var chords = settings.MonitorMoveShortcuts.Concat(new[] {
-                settings.UndoMoveShortcut, settings.CloseWindowShortcut, settings.SearchAppsShortcut
+                undo, settings.CloseWindowShortcut, settings.SearchAppsShortcut
             }).Concat(NavigationShortcutPolicy.Choices(settings)).Concat(new[] {
                 settings.MinimizeWindowShortcut, settings.PinWindowShortcut
             }).Concat(additional == null ? Enumerable.Empty<int>() : additional.Values).Select(k => (Keys)k).ToArray();

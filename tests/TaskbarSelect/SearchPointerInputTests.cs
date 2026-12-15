@@ -17,7 +17,13 @@ namespace TaskbarSelect
             IntPtr memory = Marshal.AllocHGlobal(Marshal.SizeOf(type));
             try {
                 Marshal.StructureToPtr(value, memory, false);
-                typeof(TaskbarMover).GetMethod("MouseEvent", Fields).Invoke(mover, new object[] { code, new IntPtr(message), memory });
+                object input = Marshal.PtrToStructure(memory, type);
+                // Poison the backing bytes after decoding. All routed positions and
+                // replay decisions must come from the packet checked by the service.
+                type.GetField("Position", Fields).SetValue(value, new TaskbarMover.Point { X = 99, Y = 101 });
+                type.GetField("ExtraInfo", Fields).SetValue(value, IntPtr.Zero);
+                Marshal.StructureToPtr(value, memory, false);
+                typeof(TaskbarMover).GetMethod("MouseEvent", Fields).Invoke(mover, new object[] { code, new IntPtr(message), memory, input });
             } finally { Marshal.FreeHGlobal(memory); }
         }
         internal static void Run(Action<bool, string> check)

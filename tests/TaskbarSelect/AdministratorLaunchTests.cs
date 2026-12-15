@@ -418,7 +418,9 @@ namespace TaskbarSelect
         }
         static void OwnedStage(Action<bool, string> check)
         {
-            string fixture = Path.Combine(Path.GetTempPath(), "TS-LaunchStage-" + Guid.NewGuid().ToString("N"));
+            // Keep the full random identity, but leave room for the 64-character
+            // hash and the renamed junction target under long Windows TEMP paths.
+            string fixture = Path.Combine(Path.GetTempPath(), "TS-" + Guid.NewGuid().ToString("N"));
             string profile = Path.Combine(fixture, "TaskbarSelect"), path = null, hashFolder = null;
             string selectedRoot = AdministratorLaunch.LauncherDirectory(fixture, profile, false);
             Directory.CreateDirectory(fixture);
@@ -485,7 +487,7 @@ namespace TaskbarSelect
                             "Stage rejects unexpected native-loader/config/DLL siblings without deleting or modifying them");
                     } finally { File.Delete(sidecar); }
                 }
-                string savedFolder = hashFolder + "-owned-target";
+                string savedFolder = hashFolder + "-copy";
                 Directory.Move(hashFolder, savedFolder);
                 try {
                     CreateOwnedJunction(hashFolder, savedFolder, fixture);

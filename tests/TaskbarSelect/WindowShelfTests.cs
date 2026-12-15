@@ -49,6 +49,45 @@ namespace TaskbarSelect
             Console.WriteLine("Ghost Bar idle checks per 30 seconds at 50 ms: 600 extra full refreshes avoided outside its triggers.");
         }
 
+        internal static void RunCatalogWake(Action<bool, string> assert)
+        {
+            var previous = System.Threading.SynchronizationContext.Current;
+            using (var context = new WindowsFormsSynchronizationContext()) {
+                System.Threading.SynchronizationContext.SetSynchronizationContext(context);
+                try {
+                    int calls = 0, thread = 0;
+                    int owner = System.Threading.Thread.CurrentThread.ManagedThreadId;
+                    Action<ShelfRequest> ready = delegate(ShelfRequest completed) {
+                        calls++;
+                        thread = System.Threading.Thread.CurrentThread.ManagedThreadId;
+                        using (var result = completed.Take()) assert(result != null, "The UI owns the completed icon batch");
+                    };
+                    using (var request = new ShelfRequest(1, ready)) {
+                        var worker = System.Threading.Tasks.Task.Run(delegate { request.Complete(new ShelfRequest.Result()); });
+                        assert(worker.Wait(2000) && calls == 0, "A catalog worker never touches the UI directly");
+                        Application.DoEvents();
+                        assert(calls == 1 && thread == owner && request.Take() == null,
+                            "A completed scan wakes the owning UI once without waiting for the pointer timer");
+                    }
+                    using (var request = new ShelfRequest(2, ready)) {
+                        var result = new ShelfRequest.Result();
+                        result.Icons.Add("neutral", new Bitmap(1, 1));
+                        request.Complete(result);
+                        request.Dispose();
+                        Application.DoEvents();
+                        assert(calls == 1 && result.Icons.Count == 0, "Dismissal cancels a queued reveal and frees icons");
+                    }
+                    using (var request = new ShelfRequest(3, ready)) {
+                        request.Complete(new ShelfRequest.Result());
+                        using (var polled = request.Take()) assert(polled != null, "The pointer timer may win the delivery race");
+                        request.Dispose();
+                        Application.DoEvents();
+                        assert(calls == 1, "No duplicate reveal is posted after the timer already handled the result");
+                    }
+                } finally { System.Threading.SynchronizationContext.SetSynchronizationContext(previous); }
+            }
+        }
+
         internal static void RunMinimizeRegistry(Action<bool, string> assert)
         {
             using (var registry = new ShelfMinimizeRegistry()) {
@@ -363,7 +402,7 @@ namespace TaskbarSelect
                         for (int elapsed = 0; elapsed <= duration; elapsed++) {
                             double visibility = phase.Value(elapsed);
                             using (var bitmap = button.Render(true, false, false, false)) {
-                                ShelfPaint.AnimateButton(bitmap, visibility, WindowShelfPolicy.Scale(ShelfMotion.RisePixels, dpi));
+                                new ShelfPaint.ButtonFade(visibility).Apply(bitmap, WindowShelfPolicy.Scale(ShelfMotion.RisePixels, dpi));
                                 bool covered = true;
                                 for (int y = 0; y < bitmap.Height; y++) for (int x = 0; x < bitmap.Width; x++) covered &= bitmap.GetPixel(x, y).A >= 1;
                                 if (!covered) { assert(false, "Animation never erases hit coverage at any elapsed millisecond or DPI"); return; }
@@ -375,18 +414,30 @@ namespace TaskbarSelect
                     assert(button.Bounds == bounds && button.Enabled && !button.IsHandleCreated, "Motion never moves or disables the stable native button target");
                     using (var baseline = button.Render(true, false, false, false))
                     using (var final = button.Render(true, false, false, false)) {
-                        ShelfPaint.AnimateButton(final, 1, WindowShelfPolicy.Scale(ShelfMotion.RisePixels, dpi));
+                        new ShelfPaint.ButtonFade(1).Apply(final, WindowShelfPolicy.Scale(ShelfMotion.RisePixels, dpi));
                         bool identical = true;
                         for (int y = 0; y < final.Height; y++) for (int x = 0; x < final.Width; x++) identical &= final.GetPixel(x, y) == baseline.GetPixel(x, y);
                         assert(identical && final.GetPixel(final.Width / 2, final.Height / 2).A == 255, "Final artwork is pixel-identical and icons fully opaque at each DPI");
                     }
                     using (var midway = button.Render(true, false, false, false)) {
                         int rise = WindowShelfPolicy.Scale(ShelfMotion.RisePixels, dpi), top = (button.Height - icon.Height) / 2;
-                        ShelfPaint.AnimateButton(midway, .5, rise);
+                        new ShelfPaint.ButtonFade(.5).Apply(midway, rise);
                         assert(midway.GetPixel(button.Width / 2, top).A == 1 &&
                             midway.GetPixel(button.Width / 2, top + (int)Math.Round(rise * .5)).A == 128,
                             "Intermediate artwork has the slight DPI-scaled rise inside its fixed hit area");
                     }
+                }
+            }
+            var sharedFade = new ShelfPaint.ButtonFade(.5);
+            foreach (int width in new[] { 8, 4, 17, 5 }) {
+                using (var stripe = new Bitmap(width, 7, System.Drawing.Imaging.PixelFormat.Format32bppPArgb)) {
+                    for (int y = 0; y < stripe.Height; y++) for (int x = 0; x < width; x++)
+                        stripe.SetPixel(x, y, Color.FromArgb(2 * (x + 1 + y * width), 255, 255, 255));
+                    sharedFade.Apply(stripe, 4);
+                    bool rowsMatch = true;
+                    for (int y = 0; y < stripe.Height; y++) for (int x = 0; x < width; x++)
+                        rowsMatch &= stripe.GetPixel(x, y).A == (y < 2 ? 1 : x + 1 + (y - 2) * width);
+                    assert(rowsMatch, "A shared fade preserves every source row across differently sized buttons");
                 }
             }
             using (var popup = new ShelfPopup("Neutral motion paint fixture") { ClientSize = new Size(104, 56) }) {
@@ -718,6 +769,7 @@ namespace TaskbarSelect
             RunSensitivity(assert);
             RunStackedActivation(assert);
             RunActivation(assert);
+            RunCatalogWake(assert);
             RunRendering(assert);
             RunMotion(assert);
             RunRestoreCatalog(assert);
